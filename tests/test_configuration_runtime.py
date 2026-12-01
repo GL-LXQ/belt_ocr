@@ -53,7 +53,6 @@ def create_configuration_file(configuration_directory: Path) -> None:
             "modbus_serial_port": "COM3",
             "modbus_baudrate": 9600,
             "modbus_unit_id": 1,
-            "io_machine_channels": {"1": 0},
         },
     }
     (configuration_directory / "config.yaml").write_text(
@@ -247,10 +246,7 @@ machine:
 io:
   modbus_serial_port: COM3
   modbus_baudrate: 9600
-  modbus_unit_id: 1
-  io_machine_channels:
-    "1": 0 # 一号机输入通道
-    2: 1 # 二号机输入通道
+  modbus_unit_id: 1 # 从站地址
 roi:
   x: 10 # 识别区域左边界
   y: 20
@@ -274,8 +270,8 @@ roi:
     assert saved["revision"] == snapshot["revision"]
     assert configuration_path.read_bytes() == source_bytes
 
-    # 同一服务连续保存采集参数和机器通道。
-    for timeout_ms, camera_gain, channel in (
+    # 同一服务连续保存采集参数和从站地址。
+    for timeout_ms, camera_gain, unit_id in (
         (4500, 2.5, 3),
         (5000, 3.5, 4),
     ):
@@ -283,7 +279,7 @@ roi:
             {
                 "capture_timeout_ms": timeout_ms,
                 "camera_gain": camera_gain,
-                "io_machine_channels": {"1": channel},
+                "modbus_unit_id": unit_id,
             },
             machine_reader,
             expected_revision=snapshot["revision"],
@@ -303,24 +299,17 @@ roi:
         assert "angle_list: [0, 180]" in saved_source
         assert "engine: null" in saved_source
         assert "model_directory: 'models/custom'" in saved_source
-        assert f'"1": {channel}' in saved_source
         assert "\n\ncamera:\n" in saved_source
         saved_document = yaml.safe_load(saved_source)
         assert saved_document["ocr"] == original_document["ocr"]
         assert saved_document["roi"] == original_document["roi"]
-        assert saved_document["io"]["io_machine_channels"] == {
-            "1": channel,
-            2: 1,
-        }
+        assert saved_document["io"]["modbus_unit_id"] == unit_id
 
-        # 运行配置重新读取修改后的超时、增益和机器通道。
+        # 运行配置重新读取修改后的超时、增益和从站地址。
         configuration = load_config(tmp_path)
         assert configuration.capture_timeout_ms == timeout_ms
         assert configuration.camera_gain == camera_gain
-        assert configuration.io_machine_channels == {
-            "1": channel,
-            "2": 1,
-        }
+        assert configuration.modbus_unit_id == unit_id
         assert "roi.x" not in snapshot["settings"]
 
     # 新建服务读取与连续保存后的页面配置保持一致。
@@ -397,7 +386,6 @@ def test_saved_configuration_is_loaded_by_next_runtime(tmp_path: Path) -> None:
         modbus_serial_port="COM8",
         modbus_baudrate=115200,
         modbus_unit_id=4,
-        io_machine_channels={"1": 3},
         ocr_result_timeout_ms=5000,
         max_cycle_open_ms=15000,
     )
@@ -417,7 +405,6 @@ def test_saved_configuration_is_loaded_by_next_runtime(tmp_path: Path) -> None:
     assert configuration.modbus_serial_port == "COM8"
     assert configuration.modbus_baudrate == 115200
     assert configuration.modbus_unit_id == 4
-    assert configuration.io_machine_channels == {"1": 3}
     assert configuration.ocr_result_timeout_ms == 5000
     assert configuration.max_cycle_open_ms == 15000
 
@@ -539,6 +526,7 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
             return [
                 {
                     "id": machine_number,
+                    "di_channel": machine_number - 1,
                     "machine_name": f"测试机器{machine_number}",
                     "camera_serial": f"CAM{machine_number}",
                     "frequency_meter_serial": f"FREQ{machine_number}",
@@ -589,6 +577,7 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
     assert len(captured_machine_configs) == 3
     for machine_number, machine_config in enumerate(captured_machine_configs, start=1):
         assert machine_config.machine_id == str(machine_number)
+        assert machine_config.di_channel == machine_number - 1
         assert machine_config.camera_exposure_time_us == 80.0
         assert machine_config.camera_gain == 0.0
         assert machine_config.camera_region == (machine_number * 4, 100, 640, 400)
@@ -668,6 +657,7 @@ def test_system_runtime_passes_modbus_and_camera_roi_parameters(tmp_path: Path, 
         machine_config = SimpleNamespace(
             machine_id="1",
             machine_name="测试机器",
+            di_channel=0,
             camera_serial="CAM1",
             camera_pixel_format=None,
             camera_exposure_time_us=configuration.camera_exposure_time_us,
@@ -704,7 +694,6 @@ def test_system_runtime_passes_modbus_and_camera_roi_parameters(tmp_path: Path, 
 
     runtime = system_runtime_module.SystemRuntime(configuration, configuration_directory=tmp_path)
     runtime.initialize_machines = lambda **kwargs: setattr(runtime, "machines", {"1": FakeMachine()})
-    runtime.validate_io_configuration = lambda: None
     runtime.handle_io_states = lambda states: asyncio.sleep(0)
     runtime.run_worker = lambda name, operation, **options: asyncio.sleep(0)
 
@@ -1647,8 +1636,6 @@ io:
   modbus_baudrate: 115200
   modbus_unit_id: 1
   di_debounce_ms: 150 # 去抖时间
-  io_machine_channels:
-    "1": 0
 logging:
   log_level: INFO # 日志级别
 diagnostics:

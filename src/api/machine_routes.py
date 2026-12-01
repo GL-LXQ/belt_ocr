@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Path as ApiPath, Request
 from pydantic import JsonValue
 
-from src.api.models import ApiResult, MachineInput
+from src.api.models import ApiResult, MachineInput, MachineUpdateInput
 from src.api.responses import make_response
 from src.result import Result
 from src.service.machine_service import MachineService
@@ -63,6 +63,7 @@ def save_machine_configuration(
             machine_input.frequency_meter_serial,
             machine_input.enabled,
             machine_input.remark,
+            di_channel=machine_input.di_channel,
             roi_settings=roi_settings or None,
             motion_settings=motion_settings,
             capture_fps=machine_input.capture_fps,
@@ -77,6 +78,7 @@ def save_machine_configuration(
             machine_input.frequency_meter_serial,
             machine_input.enabled,
             machine_input.remark,
+            di_channel=machine_input.di_channel,
             roi_settings=roi_settings or None,
             motion_settings=motion_settings,
             capture_fps=machine_input.capture_fps,
@@ -144,7 +146,7 @@ def create_machine_router() -> APIRouter:
     @router.put("/machines/{machine_id}", response_model=ApiResult[JsonValue])
     async def update_machine(
         machine_id: Annotated[int, ApiPath(ge=1, le=2**63 - 1)],
-        machine_input: MachineInput,
+        machine_input: MachineUpdateInput,
         request: Request,
     ):
         """在监测完全停止时修改机器。

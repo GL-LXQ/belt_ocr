@@ -12,6 +12,8 @@ from src.yaml_document import load_yaml_document
 DEFAULT_QUALIFIED_FRAME_COUNT = 24
 DEFAULT_COLD_START_DURATION_MS = 1500
 DEFAULT_COLD_START_INTERVAL_MS = 50
+MAX_DI_CHANNEL = 1999  # FC02 每次最多读取 2000 个连续输入
+CONFIGURATION_SECTIONS = ("application", "camera", "ocr", "frequency", "machine", "io")
 DEFAULT_CAMERA_REGION = (0, 436, 1280, 192)
 MACHINE_ROI_FIELDS = ("roi_x", "roi_y", "roi_width", "roi_height")
 DEFAULT_MOTION_BAND = (465, 580)
@@ -341,6 +343,7 @@ class MachineConfig:
     displacement_filter: DisplacementFilterConfig = field(default_factory=DisplacementFilterConfig)  # 本机位移过滤快照
     cold_start_duration_ms: int = 0  # 冷启动抽帧时间窗，0 表示关闭
     cold_start_interval_ms: int = DEFAULT_COLD_START_INTERVAL_MS  # 冷启动抽帧间隔
+    di_channel: int | None = None  # 相对 Modbus 起始地址的本机通道索引
 
 
 @dataclass(frozen=True)
@@ -394,7 +397,6 @@ class AppConfig:
     di_debounce_ms: int = 150  # DI 新状态的稳定确认时间，毫秒
     modbus_reconnect_interval_ms: int = 1000  # 确认 IO 中断后的重连等待间隔
     io_failure_confirm_ms: int = 1000  # IO 中断确认期限，也是启动首读的重试窗口
-    io_machine_channels: dict[str, int] = field(default_factory=dict)  # 机器编号到 DI 索引的映射
     displacement_filter: DisplacementFilterConfig = field(
         default_factory=DisplacementFilterConfig
     )  # 图片初筛横向位移过滤配置
@@ -580,7 +582,7 @@ class AppConfig:
 
 
 def read_configuration_settings(configuration_directory: Path) -> dict:
-    """读取公共业务配置，并转换路径和 DI 通道映射键。
+    """读取公共业务配置并解析路径。
 
     Args:
         configuration_directory: 包含 config.yaml 的配置目录。
@@ -620,7 +622,6 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
                 "di_debounce_ms": 150,  # DI 新状态的稳定确认时间
                 "modbus_reconnect_interval_ms": 1000,  # DI 重连等待间隔
                 "io_failure_confirm_ms": 1000,  # IO 中断确认期限，毫秒
-                "io_machine_channels": {},  # 机器编号到 DI 索引的映射
             }
     """
     # 解析配置目录并读取单一 YAML 文件。
@@ -641,18 +642,15 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
         返回示例：
             {
                 "database_path": Path("/config/data.sqlite3"),  # 解析后的业务库路径
-                "io_machine_channels": {  # 机器到通道的映射
-                    "1": 0,  # 一号机器的通道
-                },
             }
     """
     # 按固定段落顺序合并公共参数，并记录每个键的来源段落。
     settings = {}
     source_sections: dict[str, str] = {}
-    for section_name in ("application", "camera", "ocr", "frequency", "machine", "io"):
+    for section_name in CONFIGURATION_SECTIONS:
         for name, value in (section_settings.get(section_name) or {}).items():
-            # 忽略已经移除的公共帧率参数。
-            if name in ("camera_frame_rate_enabled", "camera_frame_rate_fps"):
+            # 忽略已迁入机台表的旧通道映射和公共帧率参数。
+            if name in ("io_machine_channels", "camera_frame_rate_enabled", "camera_frame_rate_fps"):
                 continue
 
             # 忽略旧相机配置中已经移除的正常停止参数。
@@ -705,10 +703,6 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
     for path_name in ("mvs_dll_directory",):
         if settings.get(path_name):
             settings[path_name] = (configuration_directory / settings[path_name]).resolve()
-
-    # 统一 DI 通道映射的机器编号为字符串，兼容 YAML 中的数字键。
-    channel_items = (settings.get("io_machine_channels") or {}).items()
-    settings["io_machine_channels"] = {str(machine_id): channel for machine_id, channel in channel_items}
 
     return settings
 
@@ -774,7 +768,6 @@ def load_config(configuration_directory: Path) -> AppConfig:
                 di_debounce_ms=150,  # DI 新状态的稳定确认时间
                 modbus_reconnect_interval_ms=1000,  # DI 重连等待间隔
                 io_failure_confirm_ms=1000,  # IO 中断确认期限，毫秒
-                io_machine_channels={},  # 机器编号到 DI 索引的映射
             )  # 路径转换为绝对路径，公共参数按实际配置返回
     """
     # 读取 YAML 公共参数并组装运行配置。
@@ -785,41 +778,18 @@ def load_config(configuration_directory: Path) -> AppConfig:
     return config
 
 
-def validate_io_configuration(config: AppConfig, enabled_machine_ids: set[str]) -> None:
-    """校验启用机器的串口与 DI 绑定，供保存和启动共同使用。
+def validate_modbus_port(serial_port: str | None) -> str:
+    """校验系统配置保存和监测启动所需的 Modbus 串口。
 
     Args:
-        config: 待校验的公共运行配置。
-        enabled_machine_ids: 实际启用机器编号集合。
+        serial_port: 配置中的串口名称。
 
     Returns:
-        返回示例：
-            None  # 串口已填写，启用机器均绑定唯一的非负整数通道
+        已填写的串口名称。
     """
-    # 拒绝未填写或空白的 IO 串口。
-    if not isinstance(config.modbus_serial_port, str) or not config.modbus_serial_port.strip():
+    if not isinstance(serial_port, str) or not serial_port.strip():
         raise ConfigurationValidationError("未配置 Modbus RTU 串口。", "modbus_serial_port")
-
-    # 为第一台缺少绑定的启用机器返回可定位字段。
-    channel_mapping = config.io_machine_channels
-    missing_machine_ids = enabled_machine_ids - channel_mapping.keys()
-    if missing_machine_ids:
-        missing_ids = sorted(missing_machine_ids)
-        raise ConfigurationValidationError(
-            f"启用机器未配置 DI 通道：{', '.join(missing_ids)}。",
-            f"io_machine_channels.{missing_ids[0]}",
-        )
-
-    # 逐台检查启用机器的通道为非负整数且不重复。
-    used_channels = set()
-    for machine_id in sorted(enabled_machine_ids):
-        channel = channel_mapping[machine_id]
-        field = f"io_machine_channels.{machine_id}"
-        if type(channel) is not int or channel < 0:
-            raise ConfigurationValidationError("DI 通道必须是大于等于零的整数。", field)
-        if channel in used_channels:
-            raise ConfigurationValidationError("启用机器不能绑定相同的 DI 通道。", field)
-        used_channels.add(channel)
+    return serial_port
 
 
 

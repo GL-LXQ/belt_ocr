@@ -135,6 +135,7 @@ def test_machine_api_saves_identity_roi_and_fixed_fps_together(machine_api, meth
         "machine_name": "新机器名",
         "camera_serial": "NEWCAM",
         "frequency_meter_serial": "NEWFREQ",
+        "di_channel": 2,
         "roi_x": 32,
         "roi_y": 48,
         "roi_width": 640,
@@ -163,6 +164,7 @@ def test_invalid_fps_preserves_machine_and_roi(machine_api, machine_service, met
         "machine_name": "新机器名",
         "camera_serial": "NEWCAM",
         "frequency_meter_serial": "NEWFREQ",
+        "di_channel": 2,
         "roi_x": 32,
         "roi_y": 48,
         "roi_width": 640,
@@ -223,7 +225,7 @@ def test_fps_database_failure_rolls_back_machine_fields_and_roi(machine_service,
     }
     with pytest.raises(sqlite3.IntegrityError, match="fps write failed"):
         if create:
-            machine_service.create_machine("新机器名", "NEWCAM", "NEWFREQ", **arguments)
+            machine_service.create_machine("新机器名", "NEWCAM", "NEWFREQ", di_channel=2, **arguments)
         else:
             machine_service.update_machine(1, "新机器名", "NEWCAM", "NEWFREQ", **arguments)
     assert machine_service.list_machines() == original

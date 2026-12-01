@@ -25,6 +25,7 @@ const machines: Machine[] = [
     machine_name: '甲机',
     camera_serial: 'CAM1',
     frequency_meter_serial: 'FREQ1',
+    di_channel: 0,
     enabled: true,
     remark: '',
     roi_x: 0,
@@ -47,6 +48,7 @@ const machines: Machine[] = [
     machine_name: '乙机',
     camera_serial: 'CAM2',
     frequency_meter_serial: 'FREQ2',
+    di_channel: 1,
     enabled: true,
     remark: '',
     roi_x: 160,
@@ -165,6 +167,7 @@ describe('单机识别区域', () => {
     await wrapper!.get('[aria-label="机器名称"]').setValue('丙机')
     await wrapper!.get('[aria-label="皮带相机序列号"]').setValue('CAM3')
     await wrapper!.get('[aria-label="频率相机"]').setValue('FREQ3')
+    await wrapper!.get('[aria-label="DI 通道"]').setValue('2')
     await wrapper!.get('[aria-label="固定帧率"]').setValue('10')
     await wrapper!.get('form').trigger('submit')
     await flushPromises()

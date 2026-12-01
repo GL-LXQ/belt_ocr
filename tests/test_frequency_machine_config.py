@@ -34,7 +34,6 @@ def frequency_configuration(tmp_path):
         },
         "io": {
             "modbus_serial_port": "COM3",
-            "io_machine_channels": {"1": 0},
         },
         "frequency": {
             "template_directory": "digits",
@@ -312,9 +311,12 @@ async def test_application_migrates_machines_with_yaml_defaults(
     legacy_machine_database,
 ):
     # API 启动时使用旧库当时的 YAML 默认值补列。
+    frequency_configuration["io"]["io_machine_channels"] = {"1": 8}
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(frequency_configuration), encoding="utf-8")
     application = create_app(tmp_path, token="f" * 32)
     async with application.router.lifespan_context(application):
         machine = application.state.machine_service.list_machines()["machines"][0]
+        assert machine["di_channel"] is None
         assert tuple(machine[name] for name in FREQUENCY_ROI_FIELDS) == (20, 40, 500, 300)
         assert machine["frequency_exposure"] == -7
 
@@ -426,7 +428,7 @@ async def test_machine_api_applies_defaults_and_validates_partial_updates(
     ) as client:
         # 新建时对省略的字段使用 YAML 默认值。
         defaults = (await client.get("/api/v1/machines/defaults")).json()["data"]
-        response = await client.post("/api/v1/machines", json={**identity, "frequency_roi_width": 450})
+        response = await client.post("/api/v1/machines", json={**identity, "di_channel": 0, "frequency_roi_width": 450})
         assert response.status_code == 200, response.text
         assert tuple(defaults[name] for name in FREQUENCY_ROI_FIELDS) == (20, 40, 500, 300)
         assert defaults["frequency_exposure"] == -7
@@ -459,6 +461,7 @@ async def test_machine_api_applies_defaults_and_validates_partial_updates(
         response = await client.post("/api/v1/machines", json={
             **identity,
             "machine_name": "另一个机台",
+            "di_channel": 1,
             "camera_serial": "CAM2",
         })
         assert response.status_code == 409
@@ -482,7 +485,8 @@ async def test_machine_enable_checks_saved_frequency_roi_after_resolution_shrink
     async with application.router.lifespan_context(application), httpx.AsyncClient(
         transport=transport, base_url="http://127.0.0.1", headers={"Authorization": "Bearer " + "f" * 32},
     ) as client:
-        assert (await client.post("/api/v1/machines", json={**identity, "enabled": False})).status_code == 200
+        created = await client.post("/api/v1/machines", json={**identity, "di_channel": 0, "enabled": False})
+        assert created.status_code == 200
         snapshot = (await client.get("/api/v1/configuration")).json()["data"]
         response = await client.put("/api/v1/configuration", json={
             "revision": snapshot["revision"],

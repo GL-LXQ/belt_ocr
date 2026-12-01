@@ -104,6 +104,26 @@ def test_migration_preserves_old_fields_schedules_indexes_and_is_idempotent(lega
         assert [columns[name][4] for name in MACHINE_ROI_FIELDS] == ["0", "436", "1280", "192"]
         assert all(columns[name][2:4] == ("INTEGER", 1) for name in MACHINE_ROI_FIELDS)
         assert columns["capture_fps"][2:5] == ("REAL", 0, None)
+        assert columns["di_channel"][2:5] == ("INTEGER", 0, None)
+        assert connection.execute("SELECT di_channel FROM machine").fetchall() == [(None,)] * 3
+
+
+def test_migrated_di_channel_constraints(legacy_database):
+    initialize_database_schema(legacy_database)
+    with closing(sqlite3.connect(legacy_database)) as connection, connection:
+        # 停用机台继续占用通道，软删除后可重新绑定。
+        connection.execute("UPDATE machine SET di_channel = 0 WHERE id = 2")
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            connection.execute("UPDATE machine SET di_channel = 0 WHERE id = 1")
+        connection.execute("UPDATE machine SET is_deleted = 1 WHERE id = 2")
+        connection.execute("UPDATE machine SET di_channel = 0 WHERE id = 1")
+        for channel in (-1, 2000, 1.5, "坏通道"):
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+                connection.execute("UPDATE machine SET di_channel = ? WHERE id = 1", (channel,))
+
+    # 再次初始化不会清空已有绑定。
+    initialize_database_schema(legacy_database)
+    assert MachineRepo(legacy_database).list_enabled()[0]["di_channel"] == 0
 
 
 @pytest.mark.asyncio
@@ -355,7 +375,7 @@ def test_concurrent_initialization_adds_columns_once(legacy_database):
         for future in futures:
             future.result()
     with closing(sqlite3.connect(legacy_database)) as connection:
-        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 23
+        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 24
 
 
 def test_initialization_retries_wal_lock_with_a_new_connection(legacy_database, monkeypatch):
@@ -378,7 +398,7 @@ def test_initialization_retries_wal_lock_with_a_new_connection(legacy_database, 
     initialize_database_schema(legacy_database)
     assert len(connections) == 2
     with closing(original_connect(legacy_database)) as connection:
-        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 23
+        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 24
 
 
 def test_initialization_does_not_retry_non_lock_errors(legacy_database, monkeypatch):
@@ -425,7 +445,7 @@ def roi_service(tmp_path):
 
 def test_creation_reads_current_yaml_and_updates_preserve_independent_roi(roi_service):
     # 首台机器显式保存 YAML 默认值。
-    first_id = roi_service.create_machine("甲", "CAM1", "FREQ1")["machine_id"]
+    first_id = roi_service.create_machine("甲", "CAM1", "FREQ1", di_channel=0)["machine_id"]
     assert first_id == 1
     first_roi = roi_service.get_machine_defaults()
     assert tuple(first_roi[name] for name in MACHINE_ROI_FIELDS) == (12, 24, 640, 400)
@@ -437,7 +457,7 @@ def test_creation_reads_current_yaml_and_updates_preserve_independent_roi(roi_se
         "camera: {displacement_filter: {motion_roi_top: 140, motion_roi_bottom: 180}}\n",
         encoding="utf-8",
     )
-    roi_service.create_machine("乙", "CAM2", "FREQ2")
+    roi_service.create_machine("乙", "CAM2", "FREQ2", di_channel=1)
     with closing(sqlite3.connect(roi_service.machine_repo.database_path)) as connection, connection:
         connection.execute("UPDATE machine SET updated_at='2000-01-01 00:00:00' WHERE id=1")
 
@@ -464,7 +484,7 @@ def test_creation_reads_current_yaml_and_updates_preserve_independent_roi(roi_se
      ("roi_y", "24"), ("roi_width", 1.5), ("roi_height", None)],
 )
 def test_service_rejects_invalid_roi_without_changing_machine(roi_service, field, value):
-    roi_service.create_machine("甲", "CAM1", "FREQ1")
+    roi_service.create_machine("甲", "CAM1", "FREQ1", di_channel=0)
     original = roi_service.list_machines()
     settings = roi_service.get_machine_defaults()
     settings[field] = value
@@ -473,7 +493,7 @@ def test_service_rejects_invalid_roi_without_changing_machine(roi_service, field
     assert error.value.field == field
     assert roi_service.list_machines() == original
     with pytest.raises(ValidationError):
-        roi_service.create_machine("乙", "CAM2", "FREQ2", roi_settings=settings)
+        roi_service.create_machine("乙", "CAM2", "FREQ2", di_channel=1, roi_settings=settings)
     assert roi_service.list_machines() == original
 
 
@@ -482,17 +502,17 @@ def test_partial_roi_is_rejected(roi_service, field):
     settings = roi_service.get_machine_defaults()
     del settings[field]
     with pytest.raises(ValidationError) as error:
-        roi_service.create_machine("甲", "CAM1", "FREQ1", roi_settings=settings)
+        roi_service.create_machine("甲", "CAM1", "FREQ1", di_channel=0, roi_settings=settings)
     assert error.value.field == field
     assert roi_service.list_machines()["machines"] == []
 
 
 def test_missing_yaml_defaults_does_not_break_editing_existing_machine(roi_service):
-    roi_service.create_machine("甲", "CAM1", "FREQ1")
+    roi_service.create_machine("甲", "CAM1", "FREQ1", di_channel=0)
     (roi_service.configuration_directory / "config.yaml").unlink()
     roi_service.update_machine(1, "甲", "CAM1", "FREQ1", enabled=False)
     with pytest.raises(ValidationError, match="默认 ROI"):
-        roi_service.create_machine("乙", "CAM2", "FREQ2")
+        roi_service.create_machine("乙", "CAM2", "FREQ2", di_channel=1)
     assert len(roi_service.list_machines()["machines"]) == 1
 
 
@@ -520,6 +540,7 @@ async def test_defaults_and_machine_api_use_current_configuration_directory(roi_
             "machine_name": "甲",
             "camera_serial": "CAM1",
             "frequency_meter_serial": "FREQ1",
+            "di_channel": 0,
             **defaults,
         }
         assert (await client.post("/api/v1/machines", json=payload)).json()["success"]
@@ -551,7 +572,7 @@ async def test_machine_api_preserves_and_validates_motion_band(roi_api, roi_serv
         # 新建接口按当前 YAML 返回并使用条带默认值。
         defaults = (await client.get("/api/v1/machines/defaults")).json()["data"]
         assert (defaults["motion_roi_top"], defaults["motion_roi_bottom"]) == (220, 270)
-        assert (await client.post("/api/v1/machines", json=identity)).is_success
+        assert (await client.post("/api/v1/machines", json={**identity, "di_channel": 0})).is_success
         saved = read_machine(roi_service, 1)
         assert (saved["motion_roi_top"], saved["motion_roi_bottom"]) == (220, 270)
 
@@ -619,12 +640,13 @@ async def test_machine_motion_field_errors(roi_api, roi_service, editing, field,
         "machine_name": "甲",
         "camera_serial": "CAM1",
         "frequency_meter_serial": "FREQ1",
+        "di_channel": 0,
         field: value,
     }
 
     # 新增使用默认条带补齐另一端，编辑使用该机已保存的一端。
     if editing:
-        roi_service.create_machine("甲", "CAM1", "FREQ1")
+        roi_service.create_machine("甲", "CAM1", "FREQ1", di_channel=0)
     original = roi_service.list_machines()
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", headers=headers) as client:
         if editing:
@@ -642,13 +664,14 @@ async def test_machine_motion_field_errors(roi_api, roi_service, editing, field,
 @pytest.mark.asyncio
 async def test_machine_api_reports_conflict_missing_machine_and_database_failure(roi_api, roi_service, caplog):
     application, _ = roi_api
-    roi_service.create_machine("甲", "CAM1", "FREQ1")
+    roi_service.create_machine("甲", "CAM1", "FREQ1", di_channel=0)
     transport = httpx.ASGITransport(app=application, client=("127.0.0.1", 1), raise_app_exceptions=False)
     headers = {"Authorization": "Bearer " + "r" * 32}
     payload = {
         "machine_name": "乙",
         "camera_serial": "CAM2",
         "frequency_meter_serial": "FREQ2",
+        "di_channel": 1,
     }
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", headers=headers) as client:
         # 重复字段返回可定位的冲突响应。
@@ -699,8 +722,8 @@ async def test_monitoring_guard_rejects_roi_writes_without_changing_other_machin
     cleanup_failed,
 ):
     application, host = roi_api
-    roi_service.create_machine("甲", "CAM1", "FREQ1")
-    roi_service.create_machine("乙", "CAM2", "FREQ2")
+    roi_service.create_machine("甲", "CAM1", "FREQ1", di_channel=0)
+    roi_service.create_machine("乙", "CAM2", "FREQ2", di_channel=1)
     original = roi_service.list_machines()
     host.status = status
     host.cleanup_failed = cleanup_failed
@@ -735,7 +758,7 @@ async def test_start_winning_command_lock_rejects_waiting_roi_save(roi_api):
 @pytest.mark.asyncio
 async def test_combined_save_winning_lock_commits_before_monitoring_start(roi_api, roi_service, monkeypatch):
     _, host = roi_api
-    roi_service.create_machine("甲", "CAM1", "FREQ1")
+    roi_service.create_machine("甲", "CAM1", "FREQ1", di_channel=0)
     entered = threading.Event()
     release = threading.Event()
     observed = []
@@ -776,8 +799,10 @@ async def test_combined_save_winning_lock_commits_before_monitoring_start(roi_ap
 
 def test_backup_and_restore_preserve_distinct_machine_rois(roi_service, tmp_path):
     # 使用空周期库验证整库快照保留两台机器的不同区域。
-    roi_service.create_machine("甲", "CAM1", "FREQ1")
-    roi_service.create_machine("乙", "CAM2", "FREQ2", roi_settings=dict(zip(MACHINE_ROI_FIELDS, (0, 100, 800, 200))))
+    roi_service.create_machine("甲", "CAM1", "FREQ1", di_channel=0)
+    roi_service.create_machine(
+        "乙", "CAM2", "FREQ2", di_channel=1, roi_settings=dict(zip(MACHINE_ROI_FIELDS, (0, 100, 800, 200))),
+    )
     save_machine_fps(roi_service, 1, 5)
     save_machine_fps(roi_service, 2, 20)
     evidence_root = tmp_path / "evidence"

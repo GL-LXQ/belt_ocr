@@ -176,6 +176,7 @@ function createDeferredResponse() {
 }
 
 const machine: Machine = {
+  di_channel: 0,
   capture_fps: 10,
   cold_start_duration_ms: 1500,
   cold_start_interval_ms: 50,
@@ -211,7 +212,6 @@ const settings: Configuration = {
   maximum_frequency_hz: 100,
   ocr_result_timeout_ms: 5000,
   max_cycle_open_ms: 15000,
-  io_machine_channels: { '1': 0 },
   database_path: '/private/measurements.db',
 }
 
@@ -1116,6 +1116,7 @@ describe('机器页面工作流', () => {
       '机器名称',
       '皮带相机序列号',
       '频率相机',
+      'DI 通道',
       '皮带相机 ROI',
       '固定帧率',
       '更新时间',
@@ -1219,6 +1220,7 @@ describe('机器页面工作流', () => {
     await fields[1].setValue('CAM-2')
     await fields[2].setValue('FREQ-2')
     await wrapper.get('textarea').setValue('新生产线')
+    await wrapper.get('[aria-label="DI 通道"]').setValue('1')
     await wrapper.get('[aria-label="固定帧率"]').setValue('10')
     await getButton(wrapper, '稍后继续').trigger('click')
     await getButton(wrapper, '添加机器').trigger('click')
@@ -1233,6 +1235,7 @@ describe('机器页面工作流', () => {
       frequency_meter_serial: 'FREQ-2',
       enabled: true,
       remark: '新生产线',
+      di_channel: 1,
       roi_x: 0,
       roi_y: 436,
       roi_width: 1280,
@@ -1326,7 +1329,7 @@ describe('机器页面工作流', () => {
     await flushPromises()
     await getButton(wrapper, '编辑').trigger('click')
     await flushPromises()
-    await wrapper.findAll('[role="dialog"] input')[1].setValue('DUPLICATE')
+    await wrapper.get('[aria-label="皮带相机序列号"]').setValue('DUPLICATE')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toBe('相机序列号重复')
@@ -1335,7 +1338,7 @@ describe('机器页面工作流', () => {
     )
     await getButton(wrapper, '稍后继续').trigger('click')
     await getButton(wrapper, '编辑').trigger('click')
-    expect((wrapper.findAll('[role="dialog"] input')[1].element as HTMLInputElement).value).toBe(
+    expect(wrapper.get<HTMLInputElement>('[aria-label="皮带相机序列号"]').element.value).toBe(
       'DUPLICATE',
     )
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')

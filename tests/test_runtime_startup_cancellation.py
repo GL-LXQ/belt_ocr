@@ -153,12 +153,13 @@ async def test_runtime_startup_stops_between_operations(tmp_path, monkeypatch, o
         evidence_directory=tmp_path / "evidence",
         mvs_development_directory=tmp_path,
         modbus_serial_port="TEST",
-        io_machine_channels={"1": 0, "2": 1},
     )
     initialize_database_schema(configuration.database_path)
     repository = MachineRepo(configuration.database_path)
-    for machine_id in ("1", "2"):
-        repository.insert(f"测试机台{machine_id}", f"CAM{machine_id}", f"USB{machine_id}", capture_fps=100)
+    for machine_id in (1, 2):
+        repository.insert(
+            f"测试机台{machine_id}", f"CAM{machine_id}", f"USB{machine_id}", di_channel=machine_id - 1, capture_fps=100,
+        )
 
     # 在真实启动顺序中暂停指定步骤，记录是否错误进入后续设备操作。
     gate = OperationGate()

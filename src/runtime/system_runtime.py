@@ -17,7 +17,7 @@ from src.camera.camera import Camera
 from src.camera.hikrobot_sdk import load_mvs_sdk
 from src.debug.cycle_debug_report import CycleDebugReportWriter
 from src.exceptions import MachineServiceError, MvsError, OcrAbortedError, OcrProcessError
-from src.config_util import AppConfig, validate_io_configuration
+from src.config_util import AppConfig, MAX_DI_CHANNEL, validate_modbus_port
 from src.repo.machine_repo import MachineRepo
 from src.service.machine_service import MachineService
 from src.frequency_adapter import FrequencyAdapter
@@ -457,12 +457,7 @@ class SystemRuntime:
             logger.debug("相机配置：%s", "，".join(camera_configuration_details))
 
             # 校验当前启用机器的串口和 DI 通道绑定。
-            self.validate_io_configuration()
-
-            # 串口名称缺失时拒绝启动。
-            serial_port = self.config.modbus_serial_port
-            if serial_port is None:
-                raise ValueError("未配置 Modbus RTU 串口。")
+            serial_port = self.validate_io_configuration()
 
             # 正式识别先校验数字模板，只拍模式直接打开频率摄像头。
             frequency_mode = self.config.frequency_mode
@@ -622,10 +617,7 @@ class SystemRuntime:
             )
 
             # 读取覆盖全部启用机器通道的首份 DI 状态。
-            input_count = max(
-                self.config.io_machine_channels[machine_id]
-                for machine_id in self.machines
-            ) + 1
+            input_count = max(machine.machine_config.di_channel for machine in self.machines.values()) + 1
             initial_states = await self.read_initial_inputs(input_count, check_startup_stop)
 
             # 将已初始化的机器设为等待现场复位。
@@ -709,17 +701,35 @@ class SystemRuntime:
                         raise
             raise
 
-    def validate_io_configuration(self) -> None:
-        """校验启用机器对应的 Modbus 串口和 DI 通道配置。
+    def validate_io_configuration(self) -> str:
+        """在连接设备前验证串口与启用机台的连续 DI 读取范围。
 
         Args:
             无外部参数。
 
         Returns:
-            返回示例：
-                None  # 当前启用机器均已配置唯一的非负 DI 通道
+            本次监测使用的串口名称，通道错误按机台汇总。
         """
-        validate_io_configuration(self.config, set(self.machines))
+        serial_port = validate_modbus_port(self.config.modbus_serial_port)
+        channel_owners = {}
+        errors = []
+        for machine in self.machines.values():
+            settings = machine.machine_config
+            label = f"机器 {settings.machine_name}（{settings.machine_id}）"
+            channel = settings.di_channel
+            if channel is None:
+                errors.append(f"{label} 未配置 DI 通道，请在机器管理中填写。")
+            elif type(channel) is not int or not 0 <= channel <= MAX_DI_CHANNEL:
+                errors.append(f"{label} 的 DI 通道必须是 0～{MAX_DI_CHANNEL} 的整数。")
+            elif self.config.modbus_input_address + channel > 65535:
+                errors.append(f"{label} 的 DI 通道 {channel} 加上起始地址 {self.config.modbus_input_address} 超出 65535。")
+            elif channel in channel_owners:
+                errors.append(f"{label} 与{channel_owners[channel]} 的 DI 通道 {channel} 重复。")
+            else:
+                channel_owners[channel] = label
+        if errors:
+            raise MachineServiceError("\n".join(errors))
+        return serial_port
 
     async def read_initial_inputs(self, input_count: int, check_startup_stop: Callable[[], None]) -> list[bool]:
         """在启动期限内重试，直到读到覆盖所有启用通道的 DI。
@@ -773,7 +783,7 @@ class SystemRuntime:
         """
         if self.modbus_client is None:
             raise RuntimeError("Modbus RTU 客户端未初始化。")
-        input_count = max(self.config.io_machine_channels[machine_id] for machine_id in self.machines) + 1
+        input_count = max(machine.machine_config.di_channel for machine in self.machines.values()) + 1
         confirm_ns = round(self.config.io_failure_confirm_ms * 1_000_000)
         debounce_ns = round(self.config.di_debounce_ms * 1_000_000)
         failure_started_ns = None
@@ -845,8 +855,8 @@ class SystemRuntime:
         # 先保留旧电平，并把中断排在每台机器的恢复基线之前。
         cycle_receipts = {}
         loop = asyncio.get_running_loop()
-        for machine_id in self.machines:
-            channel = self.config.io_machine_channels[machine_id]
+        for machine_id, machine in self.machines.items():
+            channel = machine.machine_config.di_channel
             receipt = loop.create_future()
             self.io_recovery_channels[channel] = (self.io_previous_states.get(channel), receipt)
             cycle_receipts[machine_id] = receipt
@@ -942,7 +952,7 @@ class SystemRuntime:
         debounce_ns = round(self.config.di_debounce_ms * 1_000_000)
         changed_signals = []
         for machine_id, machine in self.machines.items():
-            channel = self.config.io_machine_channels[machine_id]
+            channel = machine.machine_config.di_channel
             current_state = bool(states[channel])
             confirmed_state = self.io_previous_states.get(channel)
 

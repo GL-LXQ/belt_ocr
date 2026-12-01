@@ -181,7 +181,7 @@ def write_cycles(database: Database, configuration: Path, evidence_stage: Path, 
     machines = MachineService(database.machine_repo, configuration)
     machine_ids = [
         machines.create_machine(name, f"DEMO-CAM-{slot + 1}", f"DEMO-FREQ-{slot + 1}", slot < 3,
-                                "离线演示机台", capture_fps=80 + slot * 10)["machine_id"]
+                                "离线演示机台", di_channel=slot, capture_fps=80 + slot * 10)["machine_id"]
         for slot, name in enumerate(MACHINE_NAMES)
     ]
     samples = plan_cycles(now)

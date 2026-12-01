@@ -3,7 +3,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { api, ApiError } from '../lib/api'
 import { runtime } from '../composables/useRuntime'
-import type { Configuration, Machine, Snapshot } from '../lib/types'
+import type { Configuration, Snapshot } from '../lib/types'
 import ConfigurationView from './ConfigurationView.vue'
 import configurationSource from './ConfigurationView.vue?raw'
 
@@ -44,56 +44,9 @@ const settings: Configuration = {
   'ocr.worker_count': 3,
   max_cycle_open_ms: 15000,
   'logging.log_level': 'INFO',
-  io_machine_channels: { '1': 0, '88': 7 },
   database_path: '/private/measurements.db',
   deployment_option: '由部署环境管理',
 }
-const machines: Machine[] = [
-  {
-    capture_fps: 10,
-    cold_start_duration_ms: 1500,
-    cold_start_interval_ms: 50,
-    id: 1,
-    machine_name: '一号机 · 连续生产线采集位置',
-    camera_serial: 'CAM-1',
-    frequency_meter_serial: 'FREQ-1',
-    frequency_roi_x: 0,
-    frequency_roi_y: 0,
-    frequency_roi_width: 640,
-    frequency_roi_height: 480,
-    frequency_exposure: -6,
-    roi_x: 0,
-    roi_y: 436,
-    roi_width: 1280,
-    roi_height: 192,
-    motion_roi_top: 465,
-    motion_roi_bottom: 580,
-    enabled: true,
-    remark: '',
-  },
-  {
-    capture_fps: 10,
-    cold_start_duration_ms: 1500,
-    cold_start_interval_ms: 50,
-    id: 2,
-    machine_name: '二号机',
-    camera_serial: 'CAM-2',
-    frequency_meter_serial: 'FREQ-2',
-    frequency_roi_x: 0,
-    frequency_roi_y: 0,
-    frequency_roi_width: 640,
-    frequency_roi_height: 480,
-    frequency_exposure: -6,
-    roi_x: 0,
-    roi_y: 436,
-    roi_width: 1280,
-    roi_height: 192,
-    motion_roi_top: 465,
-    motion_roi_bottom: 580,
-    enabled: true,
-    remark: '',
-  },
-]
 let wrapper: VueWrapper | undefined
 
 /**
@@ -112,10 +65,7 @@ function getButton(label: string) {
 beforeEach(() => {
   runtime.value = null
   vi.mocked(api).mockReset()
-  vi.mocked(api).mockImplementation(async (path) => {
-    if (path === '/machines') return { machines }
-    return { settings: structuredClone(settings), revision: 'revision-1' }
-  })
+  vi.mocked(api).mockResolvedValue({ settings: structuredClone(settings), revision: 'revision-1' })
 })
 
 afterEach(() => {
@@ -134,12 +84,11 @@ describe('系统配置分区布局', () => {
     expect(wrapper.findAll('.panel')).toHaveLength(6)
     expect(wrapper.findAll('form')).toHaveLength(1)
     expect(wrapper.find('.parameter-card, .configuration-card-content').exists()).toBe(false)
-    expect(wrapper.get('.configuration-channels h3').text()).toBe('机器与 DI 通道')
     expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(6)
     expect(sections.map((section) => section.get('h2').text())).toEqual([
       '相机采集',
       '识别与周期',
-      'IO 通信与通道',
+      'IO 通信',
       '频率采集',
       '设备环境',
       '只读运行参数',
@@ -147,13 +96,13 @@ describe('系统配置分区布局', () => {
     expect(wrapper.findAll('.configuration-nav-item').map((item) => item.text())).toEqual([
       '相机采集',
       '识别与周期',
-      'IO 通信与通道',
+      'IO 通信',
       '频率采集',
       '设备环境',
       '只读运行参数',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.el-form-item').length)).toEqual([
-      6, 7, 7, 13,
+      6, 7, 4, 13,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(
@@ -192,7 +141,7 @@ describe('系统配置分区布局', () => {
 
     // 字段单位保留，分区和只读参数的小标题下不再显示说明。
     expect(wrapper.get('[aria-label="相机采集"] .el-input__suffix').text()).toBe('μs')
-    expect(wrapper.get('[aria-label="IO 通信与通道"] .el-input__suffix').text()).toBe('bps')
+    expect(wrapper.get('[aria-label="IO 通信"] .el-input__suffix').text()).toBe('bps')
     expect(wrapper.find('.configuration-heading p').exists()).toBe(false)
     expect(wrapper.find('.readonly-section > p').exists()).toBe(false)
     expect(wrapper.find('.page-description').exists()).toBe(false)
@@ -291,7 +240,7 @@ describe('系统配置分区布局', () => {
     // 点击左侧目录切换选中项，修改对应分区字段后该目录项亮起修改标点。
     const ioNavItem = wrapper
       .findAll('.configuration-nav-item')
-      .find((item) => item.text() === 'IO 通信与通道')!
+      .find((item) => item.text() === 'IO 通信')!
     expect(ioNavItem.classes()).not.toContain('has-dirty')
     await ioNavItem.trigger('click')
     expect(ioNavItem.classes()).toContain('active')
@@ -358,8 +307,7 @@ describe('系统配置分区布局', () => {
       default_roi: [12, 16, 700, 500],
       template_directory: '../样机/数字模板',
     }
-    vi.mocked(api).mockImplementation(async (path, options) => {
-      if (path === '/machines') return { machines }
+    vi.mocked(api).mockImplementation(async (_path, options) => {
       if (options?.method === 'PUT') {
         const submitted = JSON.parse(options.body as string)
         return { settings: { ...settings, ...submitted.settings }, revision: 'revision-2' }
@@ -438,56 +386,21 @@ describe('系统配置分区布局', () => {
     expect(wrapper.get('.configuration-header .el-tag').text()).toContain('有未保存的修改')
   })
 
-  it('机器通道保留长名称、新机器空绑定与已移除机器的原绑定', async () => {
+  it('IO 通信独立读取和保存，全程无需机器绑定', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
-    expect(wrapper.findAll('.channel-list .el-form-item')).toHaveLength(3)
-    expect(wrapper.get('.channel-list .el-form-item__label').text()).toContain(
-      machines[0]!.machine_name,
-    )
-    expect(wrapper.get('.channel-list .el-form-item').find('small').exists()).toBe(false)
-    expect(wrapper.text()).toContain('绑定 · 机器 88')
-    expect(wrapper.get<HTMLInputElement>('[aria-label="机器 1 DI 通道"]').element.value).toBe('0')
-    expect(wrapper.get<HTMLInputElement>('[aria-label="机器 2 DI 通道"]').element.value).toBe('')
-    expect(wrapper.get<HTMLInputElement>('[aria-label="机器 88 DI 通道"]').element.value).toBe('7')
+    expect(vi.mocked(api).mock.calls.map(([path]) => path)).toEqual(['/configuration'])
+    expect(wrapper.get('#section-io').text()).not.toContain('DI 通道')
 
-    // 修改新增机器的绑定时保留其他通道，尤其是当前机器列表以外的绑定。
-    await wrapper.get('[aria-label="机器 2 DI 通道"]').setValue('3')
+    await wrapper.get('#modbus_serial_port').setValue('COM8')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    const save = vi.mocked(api).mock.calls.at(-1)!
-    expect(JSON.parse(save[1]!.body as string).settings.io_machine_channels).toEqual({
-      '1': 0,
-      '2': 3,
-      '88': 7,
-    })
-    expect(wrapper.text()).toContain('已保存')
-  })
-
-  it('读取到异常 DI 数值时保留原文并标记控件，修正后移除错误标记', async () => {
-    vi.mocked(api).mockImplementation(async (path) => {
-      if (path === '/machines') return { machines }
-      return {
-        settings: { ...settings, io_machine_channels: { '1': 'NaN' } },
-        revision: 'revision-1',
-        invalid_fields: [
-          { field: 'io_machine_channels.1', raw_value: 'NaN', message: '必须为有限数值' },
-        ],
-      }
-    })
-    wrapper = mount(ConfigurationView, { attachTo: document.body })
-    await flushPromises()
-    const input = wrapper.get<HTMLInputElement>('[aria-label="机器 1 DI 通道"]')
-    expect(input.attributes('type')).toBe('text')
-    expect(input.attributes('aria-invalid')).toBe('true')
-    expect(input.element.value).toBe('NaN')
-    input.element.focus()
-    await input.setValue('0')
-    await flushPromises()
-    const correctedInput = wrapper.get<HTMLInputElement>('[aria-label="机器 1 DI 通道"]')
-    expect(correctedInput.attributes('type')).toBe('number')
-    expect(correctedInput.attributes('aria-invalid')).toBe('false')
-    expect(document.activeElement).toBe(correctedInput.element)
+    const [path, options] = vi.mocked(api).mock.calls.at(-1)!
+    expect(path).toBe('/configuration')
+    expect(options?.method).toBe('PUT')
+    const submitted = JSON.parse(options!.body as string).settings
+    expect(submitted.modbus_serial_port).toBe('COM8')
+    expect(submitted).not.toHaveProperty('io_machine_channels')
   })
 
   it('运行时保留草稿和保存锁，保存期间禁用整个表单且阻止重复提交', async () => {

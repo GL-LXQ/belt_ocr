@@ -37,7 +37,7 @@
 ## 2. 核心数据与术语
 
 - **数据路径**（相对 `config.yaml` 目录）：主库 `../database/beltvision.sqlite3`；月库 `../database/cycles/YYYY-MM.sqlite3`；证据图 `../evidence/YYYY/MM/DD/<machine_id>/<cycle_id>/`（表屏 `frequency/frequency.jpg`）；调试样本在 `../camera_debug/` 下的 `belt_samples/` 与 `frequency_samples/`。日志目录由桌面启动方传入，显式配置目录用其 `log/`，普通开发版用仓库 `log/`，安装版默认用系统应用日志目录。独立后端优先取 `BELTVISION_LOG_DIRECTORY`，时序日志位于日志目录下的 `runtime/cycle-timing.log`。
-- **主库 `machine` 表**：`id`、`machine_name`、`camera_serial`、`frequency_meter_serial`、`enabled`（`0|1`）、`is_deleted`（`0|1`，未删除记录名称与两相机标识唯一）；`created_at`、`updated_at`、`remark`。单机参数 `roi_x/y/width/height`、`motion_roi_top/bottom`、`capture_fps`（库中可空，启用机台启动监测前须配置）、`cold_start_duration_ms`（默认 1500，0 关闭）、`cold_start_interval_ms`（默认 50）、`frequency_roi_x/y/width/height`、`frequency_exposure`。
+- **主库 `machine` 表**：`id`、`machine_name`、`camera_serial`、`frequency_meter_serial`、`enabled`（`0|1`）、`is_deleted`（`0|1`，未删除记录名称、两相机标识及非空 DI 通道分别唯一）；`created_at`、`updated_at`、`remark`。“机器管理”维护 `di_channel`（0～1999，旧库补列留空）。单机参数 `roi_x/y/width/height`、`motion_roi_top/bottom`、`capture_fps`（库中可空，启用机台启动监测前须配置）、`cold_start_duration_ms`（默认 1500，0 关闭）、`cold_start_interval_ms`（默认 50）、`frequency_roi_x/y/width/height`、`frequency_exposure`。
 - **主库 `abnormal_events` 表**：`abnormal_event_id`、`machine_id`、`cycle_id`、`event_type`、`event_id`、`reason`、`detail`、`traceback_text`、`frequency_meter_serial`、`frequency_value_hz`、`capacity`、`occupied`、`handling_status`（`pending|handled`）、`occurrence_count`、`create_time`、`update_time`、`last_occurred_time`。每次 IO 中断独立记录实际中止的周期。机台在中断前确认为低、恢复后确认为高，且本次没有中止周期时，单独登记可能漏采。单机故障拒收新一轮 START 时仍按待处理事件累计次数。
 - **月库 `cycle_records` 表**（`CycleRecordRepo.TEXT_INDEX_SCHEMA_VERSION = 3`）：`cycle_id`（PK）、`machine_id`、`machine_name`、`start_time` / `finish_time`（UTC ISO）；`recognized_lines`、`backup_lines`（默认 `'[]'`）、`reviewed_lines`（`NULL` 未改 | `'[]'` 主动清空 | JSON 分类数组）；`final_frequency_hz`、`original_frequency_hz`、`reviewed_frequency_hz`（生成列，仅在 `frequency_reviewed` 为真时取最终值）、`frequency_reviewed`（`0|1`）、`measurement_frequencies`（本轮测量明细）；`needs_review`（`0|1`）、`review_reason`、`reviewed_at`、`evidence_directory`、`frequency_image_path`、`retained_evidence_filenames`、`evidence_cleanup_pending`、`evidence_cleanup_failed_count`。
 - **月库索引 `cycle_text_index` + `cycle_text_fts`**（FTS5 `trigram`）：普通表 `cycle_text_index` 保存 `id, cycle_id, text_category, text_value, text_source`，FTS 以其为外部内容表，以 `id` 对应 rowid、索引 `text_value`，`text_category` 取 `long|8|3|2|NULL`，`text_source` 取 `formal|backup`，同周期同类别的相同文字去重，触发器同步维护索引。
@@ -54,7 +54,7 @@
 
 ## 3. 决策与红线
 
-- **DI 启动首读只建立基线**，覆盖全部启用通道后按去抖边沿启停。中断确认从首次失败请求发起时计时，失败后的首份成功也要检查期限。串口连续读成功满去抖时间才恢复连接，各通道独立确认恢复基线，稳定低电平才解除等待复位。
+- **DI 启动首读只建立基线**。正式监测从启用机台的主库快照取通道，连接设备前检查串口、通道完整性、唯一性与起始地址加通道索引的上限 65535。首读覆盖全部启用通道后按去抖边沿启停。中断确认从首次失败请求发起时计时，失败后的首份成功也要检查期限。串口连续读成功满去抖时间才恢复连接，各通道独立确认恢复基线，稳定低电平才解除等待复位。
 - **单轮 OCR 的现场验收目标为 5 秒**，配置中的 OCR 结果等待超时 `ocr_result_timeout_ms` 为 30000 ms，采集安全超时为 5000 ms。采集先做初筛，入选帧才送 OCR。RTX 5070 三机并发超时优先评估调大 `recognition_batch_size`（当前 `1`）。
 - **严禁省略第二次 DET**：两种朝向都按组裁左右背景（默认留 40 px），180° 图额外旋转摆正。有一检框时在文字上下各留 200 px 背景，裁补至 32 的倍数高度后再二检。
 - **已放宽的 DET 阈值不可回缩**：保持 `det_initial_group_min_width_px = 10`（高 `30`）、`SECOND_DETECTION_MAX_HEIGHT_WIDTH_RATIO = 1.5`（保留瘦窄的 `11`）。以首尾唯一最宽组判向，优先三组图投票，无合格三组图时才用宽度比 ≥1.5 的两组图。平票先按组高差择图，且排除无面积/非有限坐标框。

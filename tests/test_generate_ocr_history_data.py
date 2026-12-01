@@ -154,8 +154,8 @@ def business_database_path(tmp_path: Path) -> Path:
     with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute(
             "INSERT INTO machine "
-            "(id, machine_name, camera_serial, frequency_meter_serial) "
-            "VALUES (9, '皮带机 2', 'CAM-TEST-1', 'FREQ-3')"
+            "(id, machine_name, camera_serial, frequency_meter_serial, di_channel) "
+            "VALUES (9, '皮带机 2', 'CAM-TEST-1', 'FREQ-3', 7)"
         )
 
     # 保留一条与模拟数据无关的已有业务记录。
@@ -200,7 +200,8 @@ def test_business_import_preserves_existing_records_and_machine_bindings(
 
     # 核对机器编号映射和频率仪序列号使用已有绑定。
     with closing(sqlite3.connect(business_database_path)) as connection:
-        assert connection.execute("SELECT COUNT(*) FROM machine").fetchone()[0] == 4
+        channels = connection.execute("SELECT di_channel FROM machine ORDER BY id").fetchall()
+        assert channels == [(7,), (None,), (None,), (None,)]
     with closing(sqlite3.connect(repository.find_record_month("T01"))) as connection:
         machine_id, measurement_json = connection.execute(
             "SELECT machine_id, measurement_frequencies "

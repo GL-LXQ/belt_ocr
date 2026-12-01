@@ -109,13 +109,14 @@ def run_io_samples(tmp_path, monkeypatch):
         channels = {str(index + 1): index for index in range(len(initial_states))}
         runtime = system_runtime_module.SystemRuntime(AppConfig(
             database_path=tmp_path / "runtime.db", evidence_directory=tmp_path / "evidence",
-            mvs_development_directory=tmp_path, modbus_serial_port="COM3", io_machine_channels=channels,
+            mvs_development_directory=tmp_path, modbus_serial_port="COM3",
             frequency_mode=FrequencyMode.DISABLED, modbus_poll_interval_ms=1, modbus_reconnect_interval_ms=2,
         ))
         initialize_database_schema(runtime.config.database_path)
-        for machine_id in channels:
+        for machine_id, channel in channels.items():
             queue = asyncio.Queue()
             runtime.machines[machine_id] = SimpleNamespace(
+                machine_config=SimpleNamespace(di_channel=channel),
                 apply_io_baseline=Mock(), queue=queue, enqueue_event=queue.put_nowait, event_queue_failed=False,
             )
         runtime.accepting_signals = True

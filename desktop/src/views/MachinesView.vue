@@ -60,6 +60,7 @@ let newDefaultsLoaded = false
 const minimumExposure = -(2 ** 31)
 const maximumFrequencyInteger = 2 ** 31 - 1
 const minimumMotionHeight = 32
+const maximumDiChannel = 1999
 const coldStartIntervals = [30, 40, 50, 80, 100, 150]
 const regionFields = [
   { key: 'roi_x', label: 'X', minimum: 0 },
@@ -93,6 +94,7 @@ type MachineDraft = Omit<Machine, 'id' | 'created_at' | 'updated_at' | keyof Mac
 function createMachineDraft(): MachineDraft {
   return {
     machine_name: '',
+    di_channel: null,
     camera_serial: '',
     frequency_meter_serial: '',
     enabled: true,
@@ -317,6 +319,12 @@ async function saveMachine() {
     if (!currentDraft[field].trim()) return showFieldError(field, `请填写${label}。`)
   }
 
+  // DI 通道从零开始，一次请求最多覆盖 2000 路输入。
+  const channel = currentDraft.di_channel
+  if (channel === null || !Number.isInteger(channel) || channel < 0 || channel > maximumDiChannel) {
+    return showFieldError('di_channel', `DI 通道必须是 0～${maximumDiChannel} 的整数。`)
+  }
+
   // 检查皮带相机 ROI。
   for (const field of regionFields) {
     const value = currentDraft[field.key]
@@ -443,9 +451,7 @@ async function saveMachine() {
     // 关闭编辑器，显示保存结果并刷新列表。
     editor.value = false
     notice.value =
-      id === null
-        ? '机器已添加，请在系统配置中检查 DI 通道绑定。'
-        : '机器配置已保存，下次启动监测时生效。'
+      id === null ? '机器已添加，下次启动监测时生效。' : '机器配置已保存，下次启动监测时生效。'
     await load()
   } catch (failure) {
     // 恢复输入后定位服务端返回的错误字段。
@@ -554,6 +560,9 @@ onActivated(() => {
           min-width="160"
           show-overflow-tooltip
         />
+        <ElTableColumn label="DI 通道" min-width="95">
+          <template #default="{ row: machine }">{{ machine.di_channel ?? '未配置' }}</template>
+        </ElTableColumn>
         <ElTableColumn label="皮带相机 ROI" min-width="230">
           <template #default="{ row: machine }">
             ({{ machine.roi_x }}, {{ machine.roi_y }}) · {{ machine.roi_width }} ×
@@ -713,7 +722,28 @@ onActivated(() => {
               />
             </ElFormItem>
             <ElFormItem
+              label="DI 通道"
+              for="machine-di_channel"
+              required
+              :error="errorField === 'di_channel' ? formError : ''"
+            >
+              <ElInput
+                id="machine-di_channel"
+                class="tnum-input"
+                :model-value="String(draft.di_channel ?? '')"
+                type="number"
+                min="0"
+                :max="maximumDiChannel"
+                step="1"
+                required
+                aria-label="DI 通道"
+                :aria-invalid="errorField === 'di_channel'"
+                @update:model-value="draft.di_channel = $event === '' ? null : Number($event)"
+              />
+            </ElFormItem>
+            <ElFormItem
               label="备注"
+              class="editor-remark"
               for="machine-remark"
               :error="errorField === 'remark' ? formError : ''"
             >
@@ -1150,9 +1180,13 @@ onActivated(() => {
 
 .machine-editor-form .editor-basic-grid {
   display: grid;
-  grid-template-columns: minmax(200px, 0.9fr) minmax(0, 1.3fr);
+  grid-template-columns: minmax(0, 1fr) 172px;
   gap: 14px;
   align-items: start;
+}
+
+.editor-remark {
+  grid-column: 1 / -1;
 }
 
 .machine-editor-form .editor-pair-row {

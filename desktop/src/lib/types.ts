@@ -25,6 +25,7 @@ export interface Machine extends MachineDefaults {
   machine_name: string
   camera_serial: string
   frequency_meter_serial: string
+  di_channel: number | null
   enabled: boolean
   remark: string
   capture_fps: number | null
@@ -202,12 +203,7 @@ export interface ReviewResult {
 }
 export type Configuration = Record<
   string,
-  | string
-  | number
-  | boolean
-  | null
-  | Record<string, number | string | null>
-  | (number | string | boolean | null)[]
+  string | number | boolean | null | (number | string | boolean | null)[]
 >
 export interface BackendStatus {
   processRunning?: boolean

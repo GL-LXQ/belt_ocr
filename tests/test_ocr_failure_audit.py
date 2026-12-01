@@ -36,12 +36,11 @@ def ocr_environment(tmp_path, monkeypatch, idle_frequency_camera):
         evidence_directory=tmp_path / "evidence",
         mvs_development_directory=tmp_path,
         modbus_serial_port="COM3",
-        io_machine_channels={str(number): number - 1 for number in range(1, 4)},
     )
     initialize_database_schema(configuration.database_path)
     repository = MachineRepo(configuration.database_path)
     for number in range(1, 4):
-        repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}", capture_fps=100)
+        repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}", di_channel=number - 1, capture_fps=100)
 
     # 为宿主线程准备同目录的相机识别区域配置。
     (tmp_path / "config.yaml").write_text("roi:\n  x: 0\n  y: 0\n  w: 1280\n  h: 1024\n", encoding="utf-8")

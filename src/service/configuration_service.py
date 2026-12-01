@@ -23,11 +23,12 @@ from src.camera.hikrobot_sdk import MVS_BINDING_RELATIVE_PATH
 
 from src.config_util import (
     AppConfig,
+    CONFIGURATION_SECTIONS,
     DisplacementFilterConfig,
     FREQUENCY_ROI_FIELDS,
     prepare_configuration_settings,
     validate_default_frequency_region,
-    validate_io_configuration,
+    validate_modbus_port,
 )
 from src.exceptions import ConfigurationValidationError, ConflictError, ValidationError
 from src.logging_config import SUPPORTED_LOG_LEVELS, apply_runtime_log_level
@@ -72,7 +73,6 @@ EDITABLE_SECTIONS = {
     "ocr.worker_count": "ocr",
     "max_cycle_open_ms": "machine",
     "logging.log_level": "logging",
-    "io_machine_channels": "io",
 }
 INTEGER_FIELDS = {
     "capture_qualified_frame_count",
@@ -164,7 +164,7 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
 
     # 从原始段落取出 SDK 和频率模板目录的文本。
     settings["template_directory"] = str(AppConfig.__dataclass_fields__["template_directory"].default)
-    for section_name in ("application", "camera", "ocr", "frequency", "machine", "io"):
+    for section_name in CONFIGURATION_SECTIONS:
         section = document.get(section_name) or {}
         for path_name in ("mvs_development_directory", "template_directory"):
             if path_name in section:
@@ -312,6 +312,12 @@ class ConfigurationService:
             raise ValidationError("配置草稿必须是字段字典。")
         document = deepcopy(self.document)
 
+        # 清理旧通道映射，兼容原来从不同段落读取绑定的配置文件。
+        for section_name in CONFIGURATION_SECTIONS:
+            section = document.get(section_name)
+            if isinstance(section, dict):
+                section.pop("io_machine_channels", None)
+
         # 保存时清理现场 YAML 中的旧位移开关。
         displacement_section = (document.get("camera") or {}).get("displacement_filter")
         if isinstance(displacement_section, dict):
@@ -319,7 +325,7 @@ class ConfigurationService:
 
         # 拒绝伪造的只读或未知字段修改，不将展示用绝对路径写回。
         for name, value in draft.items():
-            if name in EDITABLE_SECTIONS:
+            if name in EDITABLE_SECTIONS or name == "io_machine_channels":
                 continue
             if (
                 name not in self.settings
@@ -330,7 +336,7 @@ class ConfigurationService:
 
         # 逐项检查输入类型，整数参数不接受布尔值或小数。
         for name, section_name in EDITABLE_SECTIONS.items():
-            if name not in draft or name == "io_machine_channels":
+            if name not in draft:
                 continue
             value = draft[name]
             if name in INTEGER_FIELDS and type(value) is not int:
@@ -405,16 +411,12 @@ class ConfigurationService:
 
             # 保留原字段所属段落，未配置的新字段才使用固定业务段落。
             target_section = next(
-                (section for section in ("application", "camera", "ocr", "frequency", "machine", "io")
+                (section for section in CONFIGURATION_SECTIONS
                  if name in (document.get(section) or {})),
                 section_name,
             )
             document[target_section] = deepcopy(document.get(target_section) or {})
             document[target_section][name] = deepcopy(value)
-
-        # 只允许调整已有绑定或为实际机器补绑，不接受虚构机器编号。
-        if "io_machine_channels" in draft:
-            self.merge_channel_mapping(document, draft["io_machine_channels"], machines)
 
         # 校验系统页面允许编辑的诊断和 OCR 段落。
         section_models = (("diagnostics", DiagnosticsConfig), ("ocr", OCRConfig))
@@ -453,9 +455,7 @@ class ConfigurationService:
             configuration = AppConfig(**settings)
             configuration.validate()
 
-            # 校验启用机器的 DI 通道配置。
-            enabled_ids = {str(machine["id"]) for machine in machines if machine["enabled"]}
-            validate_io_configuration(configuration, enabled_ids)
+            validate_modbus_port(configuration.modbus_serial_port)
 
             # 校验启用机器的频率 ROI 不超出新的画面尺寸。
             for machine in machines:
@@ -495,47 +495,6 @@ class ConfigurationService:
             document,
             prepare_editable_settings(document, settings),
         )
-
-    def merge_channel_mapping(self, document: dict, mapping: object, machines: list[dict]) -> None:
-        """保留原映射键，并合并实际机器的有效 DI 通道草稿。
-
-        Args:
-            document: 待保存的嵌套 YAML 副本。
-            mapping: 页面提交的机器编号到 DI 通道字典。
-            machines: 机器服务返回的有效机器记录。
-
-        Returns:
-            返回示例：
-                None  # 有效通道写入副本，未修改配置文件
-        """
-        # 检查 DI 通道输入是否为映射。
-        if not isinstance(mapping, dict):
-            raise ValidationError("机器与 DI 绑定必须是映射。", field="io_machine_channels")
-
-        # 读取原通道配置，保留 YAML 中机器编号的数字或字符串类型。
-        section = next(
-            (name for name in ("application", "camera", "ocr", "frequency", "machine", "io")
-             if "io_machine_channels" in (document.get(name) or {})),
-            "io",
-        )
-        original = (document.get(section) or {}).get("io_machine_channels") or {}
-        original_keys = {str(machine_id): machine_id for machine_id in original}
-        machine_ids = {str(machine["id"]) for machine in machines}
-
-        # 保留已有绑定，新增绑定必须对应实际机器。
-        updated = deepcopy(original)
-        for machine_id, channel in mapping.items():
-            field = f"io_machine_channels.{machine_id}"
-            if not isinstance(machine_id, str) or machine_id not in original_keys.keys() | machine_ids:
-                raise ValidationError(f"DI 绑定中的机器 {machine_id} 不存在。", field=field)
-            if type(channel) is not int or channel < 0:
-                raise ValidationError("DI 通道必须是大于等于零的整数。", field=field)
-            updated[original_keys.get(machine_id, machine_id)] = channel
-
-        # 非空映射写入校验后的整数，空映射保留原来的 null 或缺省状态。
-        if updated:
-            document[section] = deepcopy(document.get(section) or {})
-            document[section]["io_machine_channels"] = updated
 
     def save_configuration(self, draft: dict, machine_reader: Callable[[], dict], *, expected_revision: str) -> dict:
         """校验草稿并原子替换配置文件，成功后更新最近保存的内容。
