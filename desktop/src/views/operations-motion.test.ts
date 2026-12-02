@@ -29,6 +29,7 @@ const DialogHarness = defineComponent({
 })
 const mountedPages: VueWrapper[] = []
 const machine: Machine = {
+  di_channel: 0,
   capture_fps: 10,
   cold_start_duration_ms: 1500,
   cold_start_interval_ms: 50,
@@ -54,7 +55,6 @@ const settings: Configuration = {
   camera_exposure_time_us: 1200,
   camera_gain: null,
   modbus_serial_port: 'COM3',
-  io_machine_channels: { '1': 0 },
   database_path: '/private/measurements.db',
 }
 
@@ -228,7 +228,7 @@ describe('真实操作状态与轻量动效', () => {
     expect(databaseInput.element.readOnly).toBe(true)
     expect(databaseInput.element.value).toBe('/private/measurements.db')
     expect(wrapper.get('.readonly-section').text()).toContain('数据库路径')
-    expect(vi.mocked(api).mock.calls).toHaveLength(2)
+    expect(vi.mocked(api).mock.calls.map(([path]) => path)).toEqual(['/configuration'])
   })
 })
 
@@ -263,6 +263,7 @@ describe('保存后的读取生命周期', () => {
     await wrapper.get('[aria-label="机器名称"]').setValue('新机器')
     await wrapper.get('[aria-label="皮带相机序列号"]').setValue('NEWCAM')
     await wrapper.get('[aria-label="频率相机"]').setValue('NEWFREQ')
+    await wrapper.get('[aria-label="DI 通道"]').setValue('2')
     await wrapper.get('[aria-label="固定帧率"]').setValue('10')
     await wrapper.get('form').trigger('submit')
     await flushPromises()

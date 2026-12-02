@@ -559,7 +559,7 @@ mod tests {
             directory.join("config.yaml"),
             "application:\n  database_path: data.sqlite3\n  evidence_directory: evidence\n\
              camera:\n  mvs_development_directory: sdk\nocr: {}\nfrequency: {}\nmachine: {}\n\
-             io:\n  modbus_serial_port: COM8\n  io_machine_channels: {}\n",
+             io:\n  modbus_serial_port: COM8\n",
         )
         .unwrap();
 

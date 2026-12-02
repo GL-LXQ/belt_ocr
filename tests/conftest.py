@@ -1,19 +1,44 @@
-"""提供底层相机取帧模拟，供采集和机器运行流程测试使用。"""
+"""提供机台接口、模拟相机和机器运行流程共用的测试环境。"""
 
 import asyncio
 import ctypes
 import time
 from collections import deque
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from fastapi.testclient import TestClient
 
+from src.api.app import create_app
 from src.camera import camera as camera_module
 from src.camera import hikrobot_sdk as sdk_module
 from src.camera.hikrobot_sdk import MvsCamera, MvsSdk, PIXEL_TYPE_MONO8
 from src.frequency_adapter import FrequencySnapshot
+from src.runtime import runtime_host as host_module
 from src.runtime import system_runtime as runtime_module
+
+
+@pytest.fixture
+def machine_client(tmp_path, monkeypatch):
+    """通过实际机台接口访问隔离的 SQLite 主库。"""
+    (tmp_path / "config.yaml").write_text(
+        "application: {database_path: main.sqlite3, evidence_directory: evidence}\n"
+        "camera: {mvs_development_directory: sdk, capture_timeout_ms: 5000}\n"
+        "roi: {x: 0, y: 436, w: 1280, h: 192}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(host_module, "HardwareOwnershipLock", nullcontext)
+    token = "c" * 32
+    application = create_app(tmp_path, token=token)
+    with TestClient(
+        application,
+        base_url="http://127.0.0.1",
+        client=("127.0.0.1", 1),
+        headers={"Authorization": f"Bearer {token}"},
+    ) as client:
+        yield client
 
 
 @pytest.fixture

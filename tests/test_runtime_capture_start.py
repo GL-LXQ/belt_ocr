@@ -63,6 +63,7 @@ async def capture_runtime(tmp_path, monkeypatch):
             f"测试机器{machine_number}",
             f"CAM{machine_number}",
             f"FREQ{machine_number}",
+            di_channel=machine_number - 1,
             capture_fps=100,
         )
     runtime.initialize_machines()
@@ -774,7 +775,6 @@ async def test_invalid_io_read_restarts_start_and_close_debounce(capture_runtime
     runtime = capture_runtime
     runtime.config = replace(
         runtime.config,
-        io_machine_channels={"1": 0, "2": 1, "3": 2},
         di_debounce_ms=150,
         modbus_poll_interval_ms=1,
     )
@@ -822,7 +822,7 @@ async def test_invalid_io_read_restarts_start_and_close_debounce(capture_runtime
 async def test_io_disconnect_summary(capture_runtime, monkeypatch, late_response):
     runtime = capture_runtime
     runtime.config = replace(
-        runtime.config, io_machine_channels={"1": 0, "2": 1, "3": 2},
+        runtime.config,
         modbus_poll_interval_ms=1, modbus_reconnect_interval_ms=1,
     )
     runtime.accepting_signals = True

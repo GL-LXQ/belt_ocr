@@ -298,14 +298,14 @@ async def test_slow_log_listener_does_not_block_di_event_loop(isolated_root_logg
 
     class FakeMachine:
         def __init__(self):
-            self.machine_config = SimpleNamespace(machine_id="machine-1")
+            self.machine_config = SimpleNamespace(machine_id="machine-1", di_channel=0)
 
         def apply_io_baseline(self, current_state):
             pass
 
     class FakeSystemRuntime(SystemRuntime):
         def __init__(self):
-            self.config = SimpleNamespace(io_machine_channels={"machine-1": 0}, di_debounce_ms=0)
+            self.config = SimpleNamespace(di_debounce_ms=0)
             self.machines = {"machine-1": FakeMachine()}
             self.io_previous_states = {}
             self.io_candidates = {}

@@ -26,6 +26,7 @@ const wrappers: VueWrapper[] = []
 const requests: URL[] = []
 const writeText = vi.fn()
 const machine: Machine = {
+  di_channel: 0,
   capture_fps: 10,
   cold_start_duration_ms: 1500,
   cold_start_interval_ms: 50,

@@ -3,13 +3,15 @@
 from datetime import date
 from typing import Annotated, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, TypeAdapter, WithJsonSchema
+from pydantic import field_validator, model_validator
 
-from src.config_util import DEFAULT_COLD_START_DURATION_MS, DEFAULT_COLD_START_INTERVAL_MS
+from src.config_util import DEFAULT_COLD_START_DURATION_MS, DEFAULT_COLD_START_INTERVAL_MS, MAX_DI_CHANNEL
 from src.enums import AbnormalHandlingStatus
 
 
 ResponseData = TypeVar("ResponseData")
+DiChannel = Annotated[int, Field(strict=True, ge=0, le=MAX_DI_CHANNEL)]
 
 
 class ApiResult(BaseModel, Generic[ResponseData]):
@@ -59,6 +61,7 @@ class MachineInput(BaseModel):
     machine_name: str = Field(min_length=1, max_length=200)
     camera_serial: str = Field(min_length=1, max_length=200)
     frequency_meter_serial: str = Field(min_length=1, max_length=200)
+    di_channel: DiChannel
     enabled: StrictBool = True
     remark: str | None = Field(default=None, max_length=2000)
     roi_x: int | None = Field(default=None, strict=True)
@@ -82,6 +85,23 @@ class MachineInput(BaseModel):
         """拒绝显式提交空值，省略帧率时保留原配置。"""
         if value is None:
             raise ValueError("固定帧率不能为 null。")
+        return value
+
+
+class MachineUpdateInput(MachineInput):
+    """修改机台时可省略已有 DI 绑定。"""
+
+    # None 只标记省略，接口文档与实际请求均只接受整数。
+    di_channel: Annotated[
+        DiChannel | None, WithJsonSchema(TypeAdapter(DiChannel).json_schema()),
+    ] = Field(default_factory=lambda: None)
+
+    @field_validator("di_channel")
+    @classmethod
+    def validate_di_channel_presence(cls, value: int | None) -> int:
+        """拒绝显式清空通道，省略字段时保留原值。"""
+        if value is None:
+            raise ValueError("DI 通道不能为 null。")
         return value
 
 

@@ -16,6 +16,7 @@ from src.config_util import (
     FREQUENCY_MACHINE_FIELDS,
     FREQUENCY_ROI_FIELDS,
     MACHINE_ROI_FIELDS,
+    MAX_DI_CHANNEL,
     MIN_MOTION_HEIGHT,
     MOTION_BAND_FIELDS,
 )
@@ -86,6 +87,7 @@ class MachineRepo:
         enabled: bool = True,
         remark: str | None = None,
         *,
+        di_channel: int | None = None,
         camera_region: tuple[int, int, int, int] = DEFAULT_CAMERA_REGION,
         motion_band: tuple[int, int] = DEFAULT_MOTION_BAND,
         capture_fps: float | None = None,
@@ -102,6 +104,7 @@ class MachineRepo:
             frequency_meter_serial: 绑定的频率相机标识。
             enabled: 是否启用，默认启用。
             remark: 机器备注，默认无备注。
+            di_channel: 本机 DI 通道，旧机台可为空。
             camera_region: 已校验的本机 X、Y、宽、高。
             motion_band: 本机位移条带的传感器起始行和结束行。
             capture_fps: 已校验的固定帧率；省略时保存为空。
@@ -121,17 +124,18 @@ class MachineRepo:
             configure_sqlite_connection(connection)
             cursor = connection.execute(
                 "INSERT INTO machine "
-                "(machine_name, camera_serial, frequency_meter_serial, enabled, remark, "
+                "(machine_name, camera_serial, frequency_meter_serial, enabled, remark, di_channel, "
                 "roi_x, roi_y, roi_width, roi_height, motion_roi_top, motion_roi_bottom, capture_fps, "
                 "cold_start_duration_ms, cold_start_interval_ms, "
                 "frequency_roi_x, frequency_roi_y, frequency_roi_width, frequency_roi_height, frequency_exposure) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     machine_name,
                     camera_serial,
                     frequency_meter_serial,
                     enabled,
                     remark,
+                    di_channel,
                     *camera_region,
                     *motion_band,
                     capture_fps,
@@ -151,23 +155,27 @@ class MachineRepo:
         camera_serial: str,
         frequency_meter_serial: str,
         exclude_id: int | None = None,
+        *,
+        di_channel: int | None = None,
     ) -> str | None:
-        """查询机器名称和两台相机的标识，返回首个重复字段。
+        """查询未删除机器的名称、相机和 DI 绑定，返回首个重复字段。
 
         Args:
             machine_name: 待保存的机器名称。
             camera_serial: 待绑定的相机序列号。
             frequency_meter_serial: 待绑定的频率相机标识。
             exclude_id: 编辑时排除的机器编号，新增时为 None。
+            di_channel: 提交的通道索引，省略绑定时为 None。
 
         Returns:
             返回示例：
                 "machine_name"  # 机器名称重复
                 "camera_serial"  # 相机序列号重复
                 "frequency_meter_serial"  # 频率相机标识重复
-                None  # 三个字段均未重复
+                "di_channel"  # DI 通道重复
+                None  # 均未重复
         """
-        # 一次查询三个字段在未删除记录中是否已有对应记录，并排除正在编辑的机器。
+        # 排除正在编辑的机器，停用机台仍占用已有绑定。
         with closing(
             sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
         ) as connection:
@@ -176,21 +184,22 @@ class MachineRepo:
                 "SELECT "
                 "EXISTS(SELECT 1 FROM machine WHERE machine_name = ? AND is_deleted = 0 AND id IS NOT ?), "
                 "EXISTS(SELECT 1 FROM machine WHERE camera_serial = ? AND is_deleted = 0 AND id IS NOT ?), "
-                "EXISTS(SELECT 1 FROM machine WHERE frequency_meter_serial = ? AND is_deleted = 0 AND id IS NOT ?)",
+                "EXISTS(SELECT 1 FROM machine WHERE frequency_meter_serial = ? AND is_deleted = 0 AND id IS NOT ?), "
+                "EXISTS(SELECT 1 FROM machine WHERE di_channel = ? AND is_deleted = 0 AND id IS NOT ?)",
                 (
                     machine_name, exclude_id,
                     camera_serial, exclude_id,
                     frequency_meter_serial, exclude_id,
+                    di_channel, exclude_id,
                 ),
             ).fetchone()
 
-        # 按表单字段顺序返回首个重复项。
-        fields = ("machine_name", "camera_serial", "frequency_meter_serial")
+        # 按名称、相机和 DI 通道的顺序返回首个重复项。
+        fields = ("machine_name", "camera_serial", "frequency_meter_serial", "di_channel")
         for field, duplicated in zip(fields, duplicates):
             if duplicated:
                 return field
 
-        # 三个字段都不重复时返回空。
         return None
 
     def list_all(self) -> list[dict]:
@@ -206,6 +215,7 @@ class MachineRepo:
                     "machine_name": "皮带机",  # 机器名称
                     "camera_serial": "CAM001",  # 相机序列号
                     "frequency_meter_serial": "FREQ001",  # 频率相机标识
+                    "di_channel": 0,  # 单机 DI 通道
                     "enabled": True,  # 是否启用
                     "created_at": "2026-09-20 08:00:00",  # UTC 创建时间
                     "updated_at": "2026-09-20 08:00:00",  # UTC 修改时间
@@ -219,7 +229,7 @@ class MachineRepo:
             configure_sqlite_connection(connection)
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
-                "SELECT id, machine_name, camera_serial, frequency_meter_serial, "
+                "SELECT id, machine_name, camera_serial, frequency_meter_serial, di_channel, "
                 "enabled, created_at, updated_at, remark, roi_x, roi_y, roi_width, roi_height, capture_fps, "
                 "motion_roi_top, motion_roi_bottom, cold_start_duration_ms, cold_start_interval_ms, "
                 "frequency_roi_x, frequency_roi_y, frequency_roi_width, frequency_roi_height, frequency_exposure "
@@ -268,6 +278,7 @@ class MachineRepo:
                     "machine_name": "皮带机",  # 机器名称
                     "camera_serial": "CAM001",  # 相机序列号
                     "frequency_meter_serial": "FREQ001",  # 频率相机标识
+                    "di_channel": 0,  # 单机 DI 通道
                     "enabled": True,  # 是否启用
                     "created_at": "2026-09-20 08:00:00",  # UTC 创建时间
                     "updated_at": "2026-09-20 08:00:00",  # UTC 修改时间
@@ -306,6 +317,7 @@ class MachineRepo:
         enabled: bool,
         remark: str | None,
         *,
+        di_channel: int | None = None,
         camera_region: tuple[int, int, int, int] | None = None,
         motion_band: tuple[int, int] | None = None,
         capture_fps: float | None = None,
@@ -322,6 +334,7 @@ class MachineRepo:
             frequency_meter_serial: 修改后的频率相机标识。
             enabled: 修改后的启用状态。
             remark: 修改后的备注，无备注时为 None。
+            di_channel: 本次提交的 DI 通道，省略时保留原值。
             camera_region: 本机区域；未提交时保留数据库中的区域。
             motion_band: 提交的本机位移条带。
             capture_fps: 单机固定帧率；未提交时保留该机器已有值。
@@ -336,6 +349,10 @@ class MachineRepo:
         # 省略区域时只更新原机器字段。
         assignments = "machine_name = ?, camera_serial = ?, frequency_meter_serial = ?, enabled = ?, remark = ?"
         values = (machine_name, camera_serial, frequency_meter_serial, enabled, remark)
+        if di_channel is not None:
+            assignments += ", di_channel = ?"
+            values += (di_channel,)
+
         if camera_region is not None:
             assignments += ", roi_x = ?, roi_y = ?, roi_width = ?, roi_height = ?"
             values += camera_region
@@ -606,6 +623,12 @@ class MachineRepo:
         for name, value in zip(MOTION_BAND_FIELDS, default_motion_band or DEFAULT_MOTION_BAND):
             configuration_columns[name] = f"INTEGER NOT NULL DEFAULT {value:d} CHECK ({name} >= 0)"
 
+        # 旧库补列留空，待操作员核对现场接线后填写。
+        configuration_columns["di_channel"] = (
+            "INTEGER CHECK (di_channel IS NULL OR "
+            f"(typeof(di_channel) = 'integer' AND di_channel BETWEEN 0 AND {MAX_DI_CHANNEL}))"
+        )
+
         # 新库与旧库迁移共用相同的机器配置列定义。
         configuration_columns_sql = ",\n".join(
             f"{name} {definition}" for name, definition in configuration_columns.items()
@@ -643,7 +666,7 @@ class MachineRepo:
         # 为有旧配置的机器迁移首档帧率。
         MachineRepo.migrate_capture_fps(connection, existing_columns)
 
-        # 机器名称和两台相机的标识只在未删除记录中保持唯一。
+        # 未删除机台的名称、相机标识与已绑定的 DI 通道分别唯一。
         connection.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS machine_name_active ON machine(machine_name) WHERE is_deleted = 0"
         )
@@ -654,4 +677,8 @@ class MachineRepo:
         connection.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS machine_frequency_meter_serial_active "
             "ON machine(frequency_meter_serial) WHERE is_deleted = 0"
+        )
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS machine_di_channel_active "
+            "ON machine(di_channel) WHERE is_deleted = 0 AND di_channel IS NOT NULL"
         )

@@ -22,6 +22,7 @@ const DialogHarness = defineComponent({
   </section>`,
 })
 const machines: Machine[] = [1, 2].map((id) => ({
+  di_channel: id - 1,
   capture_fps: id === 2 ? 20 : 5,
   cold_start_duration_ms: 1500,
   cold_start_interval_ms: id === 2 ? 75 : 50,
@@ -94,7 +95,7 @@ describe('机器固定帧率', () => {
         return Promise.resolve({
           machines: [
             { ...machines[0], capture_fps: 20.5 },
-            { ...machines[1], capture_fps: null },
+            { ...machines[1], capture_fps: null, di_channel: null },
           ],
         })
       return readApi(path, options)
@@ -103,6 +104,10 @@ describe('机器固定帧率', () => {
     expect(wrapper!.text()).toContain('20.5 FPS')
     expect(wrapper!.text()).toContain('未配置')
     const columns = wrapper!.findAll('th').map((column) => column.text())
+    const channelIndex = columns.indexOf('频率相机') + 1
+    expect(columns[channelIndex]).toBe('DI 通道')
+    const rows = wrapper!.findAll('.machine-table .el-table__row')
+    expect(rows.map((row) => row.findAll('td')[channelIndex]!.text())).toEqual(['0', '未配置'])
     expect(columns[columns.indexOf('皮带相机 ROI') + 1]).toBe('固定帧率')
     await wrapper!.get('[aria-label="编辑 1号机"]').trigger('click')
     await flushPromises()
@@ -131,6 +136,9 @@ describe('机器固定帧率', () => {
     await wrapper!.get('[aria-label="编辑 1号机"]').trigger('click')
     await flushPromises()
     await wrapper!.get('[aria-label="机器名称"]').setValue('新名称')
+    const basic = wrapper!.get('.editor-basic-grid')
+    expect(basic.get<HTMLInputElement>('[aria-label="DI 通道"]').element.value).toBe('0')
+    await basic.get('[aria-label="DI 通道"]').setValue('1999')
     await wrapper!.get('#machine-roi_width').setValue('640')
     await wrapper!.get('[aria-label="固定帧率"]').setValue('15.5')
     await wrapper!.get('form').trigger('submit')
@@ -141,6 +149,7 @@ describe('机器固定帧率', () => {
     const payload = JSON.parse(writes[0]![1]!.body as string)
     expect(payload).toMatchObject({
       machine_name: '新名称',
+      di_channel: 1999,
       roi_width: 640,
       capture_fps: 15.5,
     })
@@ -159,6 +168,7 @@ describe('机器固定帧率', () => {
       await nextTick()
       expect(wrapper!.get('[aria-label="编辑 1号机"]').attributes('disabled')).toBeDefined()
       expect(wrapper!.get<HTMLInputElement>('#machine-roi_width').element.disabled).toBe(true)
+      expect(wrapper!.get<HTMLInputElement>('#machine-di_channel').element.disabled).toBe(true)
       expect(wrapper!.get<HTMLInputElement>('[aria-label="固定帧率"]').element.disabled).toBe(true)
       await wrapper!.get('form').trigger('submit')
       expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method)).toBe(false)
@@ -173,6 +183,7 @@ describe('机器固定帧率', () => {
       .trigger('click')
     await flushPromises()
     expect(wrapper!.get<HTMLInputElement>('[aria-label="固定帧率"]').element.value).toBe('')
+    expect(wrapper!.get<HTMLInputElement>('[aria-label="DI 通道"]').element.value).toBe('')
     expect(wrapper!.get<HTMLInputElement>('#machine-cold_start_duration_ms').element.value).toBe(
       '1500',
     )
@@ -183,11 +194,18 @@ describe('机器固定帧率', () => {
     await wrapper!.get('[aria-label="固定帧率"]').setValue('10')
     await wrapper!.get('form').trigger('submit')
     await flushPromises()
+    const channel = wrapper!.get<HTMLInputElement>('[aria-label="DI 通道"]')
+    expect(document.activeElement).toBe(channel.element)
+    expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method)).toBe(false)
+    await channel.setValue('2')
+    await wrapper!.get('form').trigger('submit')
+    await flushPromises()
     const writes = vi.mocked(api).mock.calls.filter(([, options]) => options?.method)
     expect(writes).toHaveLength(1)
     expect(writes[0]![0]).toBe('/machines')
     expect(JSON.parse(writes[0]![1]!.body as string)).toMatchObject({
       capture_fps: 10,
+      di_channel: 2,
       cold_start_duration_ms: 1500,
       cold_start_interval_ms: 50,
     })
@@ -239,6 +257,18 @@ describe('机器固定帧率', () => {
     )
     expect(wrapper!.text()).toContain('保存失败')
     expect(wrapper!.find('[aria-label="关闭编辑"]').exists()).toBe(true)
+  })
+
+  it.each(['', '-1', '1.5', '2000'])('非法 DI 通道 %j 阻止保存并定位输入', async (value) => {
+    await openPage()
+    await wrapper!.get('[aria-label="编辑 1号机"]').trigger('click')
+    const input = wrapper!.get<HTMLInputElement>('#machine-di_channel')
+    await input.setValue(value)
+    await wrapper!.get('form').trigger('submit')
+    await flushPromises()
+    expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method)).toBe(false)
+    expect(input.attributes('aria-invalid')).toBe('true')
+    expect(document.activeElement).toBe(input.element)
   })
 
   it.each(['', '0', '-1'])('非法固定帧率 %j 阻止整份保存并定位输入', async (value) => {

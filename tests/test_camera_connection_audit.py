@@ -277,14 +277,13 @@ def camera_environment(tmp_path, monkeypatch, idle_frequency_camera):
         evidence_directory=tmp_path / "evidence",
         mvs_development_directory=tmp_path,
         modbus_serial_port="COM3",
-        io_machine_channels={str(number): number - 1 for number in range(1, 5)},
     )
     initialize_database_schema(configuration.database_path)
 
     # 在机器表登记四台已启用机器。
     repository = MachineRepo(configuration.database_path)
     for number in range(1, 5):
-        repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}", capture_fps=100)
+        repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}", di_channel=number - 1, capture_fps=100)
 
     # 替换外部设备依赖，保留真实机器和数据库流程。
     camera_sdk = FakeCameraSdk()
@@ -308,6 +307,69 @@ async def test_missing_machine_fps_rejects_monitoring_before_opening_devices(cam
             await runtime.start()
         assert not runtime.accepting_signals
         assert camera_sdk.opened_serials == []
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel, address, reason", [
+    (None, 0, "未配置 DI 通道"),
+    (1.5, 0, "0～1999"),
+    (2000, 0, "0～1999"),
+    (0, 0, "与机器 测试机器1（1） 的 DI 通道 0 重复"),
+    (1, 65535, "超出 65535"),
+])
+async def test_di_preflight_identifies_machine_before_opening_devices(
+    camera_environment, monkeypatch, channel, address, reason,
+):
+    configuration, camera_sdk = camera_environment
+    # 从实际机台记录构造异常快照，包括正常数据库约束会拦住的值。
+    rows = MachineRepo(configuration.database_path).list_enabled()
+    rows[1]["di_channel"] = channel
+    monkeypatch.setattr(MachineRepo, "list_enabled", lambda self: rows)
+    frequency_open = AsyncMock()
+    monkeypatch.setattr(system_runtime_module.FrequencyAdapter, "open", frequency_open)
+    modbus = Mock()
+    monkeypatch.setattr(system_runtime_module, "ModbusClient", modbus)
+    configuration = replace(configuration, modbus_input_address=address)
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    try:
+        with pytest.raises(MachineServiceError) as failure:
+            await runtime.start()
+        assert "测试机器2（2）" in str(failure.value) and reason in str(failure.value)
+        assert not runtime.accepting_signals and not camera_sdk.opened_serials
+        frequency_open.assert_not_awaited()
+        modbus.assert_not_called()
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_sparse_machine_channels_drive_initial_read_and_polling(camera_environment, monkeypatch):
+    configuration, _ = camera_environment
+    with sqlite3.connect(configuration.database_path) as connection:
+        connection.execute("UPDATE machine SET di_channel = 1999 WHERE id = 1")
+        connection.execute("UPDATE machine SET di_channel = 0 WHERE id = 2")
+        connection.execute("UPDATE machine SET di_channel = 11 WHERE id = 3")
+        connection.execute("UPDATE machine SET enabled = 0, di_channel = NULL WHERE id = 4")
+    configuration = replace(configuration, modbus_input_address=63536)
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    polls = []
+    second_read = asyncio.Event()
+
+    async def read_inputs(client, *, address, count):
+        polls.append((address, count))
+        if len(polls) == 2:
+            second_read.set()
+        return [False] * 1999 + [True]
+
+    monkeypatch.setattr(FakeModbusClient, "read_discrete_inputs", read_inputs)
+    try:
+        await runtime.start()
+        await asyncio.wait_for(second_read.wait(), 2)
+        assert set(polls) == {(63536, 2000)}
+        assert runtime.io_previous_states == {1999: True, 0: False, 11: False}
+        assert runtime.machines["1"].waiting_cycle_reset and not runtime.machines["2"].waiting_cycle_reset
     finally:
         await runtime.stop()
 
@@ -1001,7 +1063,7 @@ async def test_initial_io_logs_match_closed_or_waiting_for_reset_state(
                 assert record.getMessage() == "等待现场停止复位"
                 assert record.levelno == logging.INFO
             else:
-                channel = configuration.io_machine_channels[record.machine_id]
+                channel = runtime.machines[record.machine_id].machine_config.di_channel
                 assert record.getMessage() == f"IO初始状态正常，通道{channel}，已关闭"
                 assert record.levelno == logging.DEBUG
     finally:

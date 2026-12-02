@@ -35,6 +35,7 @@ _DUPLICATE_FIELD_MESSAGES = {
     "machine_name": "机器名称已存在，请修改。",
     "camera_serial": "皮带相机序列号已被其他机器使用。",
     "frequency_meter_serial": "频率相机已被其他机器使用。",
+    "di_channel": "DI 通道已被其他机器使用。",
 }
 
 
@@ -184,6 +185,7 @@ class MachineService:
         enabled: bool = True,
         remark: str | None = None,
         *,
+        di_channel: int,
         roi_settings: dict | None = None,
         motion_settings: dict | None = None,
         capture_fps: float | None = None,
@@ -199,6 +201,7 @@ class MachineService:
             frequency_meter_serial: 提交的必填频率相机标识。
             enabled: 是否启用，默认启用。
             remark: 机器备注，无备注时为 None。
+            di_channel: 已校验的本机 DI 通道。
             roi_settings: 完整区域；省略时读取当前 YAML 默认值。
             motion_settings: 提交的条带行号，缺省行号取自当前 YAML。
             capture_fps: 单机固定帧率；省略时保持未配置状态。
@@ -257,7 +260,9 @@ class MachineService:
             raise ValidationError(str(error), field=error.field) from error
 
         # 检查表单中的重复字段。
-        duplicate_field = self.machine_repo.find_duplicate_field(machine_name, camera_serial, frequency_meter_serial)
+        duplicate_field = self.machine_repo.find_duplicate_field(
+            machine_name, camera_serial, frequency_meter_serial, di_channel=di_channel,
+        )
         if duplicate_field:
             raise ConflictError(_DUPLICATE_FIELD_MESSAGES[duplicate_field], field=duplicate_field)
 
@@ -268,6 +273,7 @@ class MachineService:
             frequency_meter_serial,
             enabled,
             remark,
+            di_channel=di_channel,
             camera_region=camera_region,
             motion_band=motion_band,
             capture_fps=normalized_fps,
@@ -291,6 +297,7 @@ class MachineService:
         enabled: bool = True,
         remark: str | None = None,
         *,
+        di_channel: int | None = None,
         roi_settings: dict | None = None,
         motion_settings: dict | None = None,
         capture_fps: float | None = None,
@@ -307,6 +314,7 @@ class MachineService:
             frequency_meter_serial: 提交的必填频率相机标识。
             enabled: 是否启用。
             remark: 机器备注，无备注时为 None。
+            di_channel: 已提交的 DI 通道，省略时保留原值。
             roi_settings: 完整区域；省略时保留该机器已有值。
             motion_settings: 本次提交的条带行号；省略时保留数据库中的条带。
             capture_fps: 单机固定帧率；省略时保留该机器已有值。
@@ -348,6 +356,7 @@ class MachineService:
             camera_serial,
             frequency_meter_serial,
             exclude_id=machine_id,
+            di_channel=di_channel,
         )
         if duplicate_field:
             raise ConflictError(_DUPLICATE_FIELD_MESSAGES[duplicate_field], field=duplicate_field)
@@ -360,6 +369,7 @@ class MachineService:
             frequency_meter_serial,
             enabled,
             remark,
+            di_channel=di_channel,
             camera_region=camera_region,
             motion_band=motion_band,
             capture_fps=normalized_fps,
@@ -555,7 +565,7 @@ class MachineService:
             config: 本次监测或模拟使用的公共参数。
 
         Returns:
-            含本机 ROI、位移条带、固定帧率与冷启动参数的快照。
+            含本机 DI 绑定、相机和采集参数的快照。离线模拟可使用空通道。
         """
         # 在创建采集资源前检查本机条带，错误中保留机器身份。
         try:
@@ -582,6 +592,7 @@ class MachineService:
             machine_name=machine["machine_name"],
             camera_serial=machine["camera_serial"],
             frequency_meter_serial=machine["frequency_meter_serial"],
+            di_channel=machine["di_channel"],
             camera_region=(machine["roi_x"], machine["roi_y"], machine["roi_width"], machine["roi_height"]),
             displacement_filter=displacement_filter,
             capture_fps=capture_fps,
@@ -642,6 +653,7 @@ class MachineService:
                             "machine_name": "皮带机",  # 机器名称
                             "camera_serial": "CAM001",  # 相机序列号
                             "frequency_meter_serial": "FREQ001",  # 频率相机标识
+                            "di_channel": 0,  # 单机 DI 通道
                             "enabled": True,  # 是否启用
                             "created_at": "2026-09-20 08:00:00",  # UTC 创建时间
                             "updated_at": "2026-09-20 08:00:00",  # UTC 修改时间

@@ -1,40 +1,16 @@
 """验证单机冷启动参数的保存、旧库补列与监测快照。"""
 
 import sqlite3
-from contextlib import closing, nullcontext
+from contextlib import closing
 
 import pytest
-from fastapi.testclient import TestClient
 
-from src.api.app import create_app
 from src.config_util import MachineConfig, load_config
 from src.database import initialize_database_schema
-from src.runtime import runtime_host as host_module
 from src.service.machine_service import MachineService
 
 
 MACHINE_IDENTITY = {"machine_name": "测试机器", "camera_serial": "CAM1", "frequency_meter_serial": "FREQ1"}
-
-
-@pytest.fixture
-def machine_client(tmp_path, monkeypatch):
-    """通过实际机台接口访问隔离的 SQLite 主库。"""
-    (tmp_path / "config.yaml").write_text(
-        "application: {database_path: main.sqlite3, evidence_directory: evidence}\n"
-        "camera: {mvs_development_directory: sdk, capture_timeout_ms: 5000}\n"
-        "roi: {x: 0, y: 436, w: 1280, h: 192}\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(host_module, "HardwareOwnershipLock", nullcontext)
-    token = "c" * 32
-    application = create_app(tmp_path, token=token)
-    with TestClient(
-        application,
-        base_url="http://127.0.0.1",
-        client=("127.0.0.1", 1),
-        headers={"Authorization": f"Bearer {token}"},
-    ) as client:
-        yield client
 
 
 def test_database_defaults_and_partial_migration_preserve_existing_value(tmp_path):
@@ -77,11 +53,12 @@ def test_machine_api_saves_defaults_and_partial_changes(machine_client, tmp_path
     assert (defaults["cold_start_duration_ms"], defaults["cold_start_interval_ms"]) == (1500, 50)
 
     # 第一台使用默认参数，第二台允许时间窗超过超时、间隔短于硬件帧周期。
-    first = machine_client.post(machines_path, json=MACHINE_IDENTITY)
+    first = machine_client.post(machines_path, json={**MACHINE_IDENTITY, "di_channel": 0})
     assert first.status_code == 200, first.text
     second_identity = {"machine_name": "第二台", "camera_serial": "CAM2", "frequency_meter_serial": "FREQ2"}
     second = machine_client.post(machines_path, json={
-        **second_identity, "capture_fps": 10, "cold_start_duration_ms": 6000, "cold_start_interval_ms": 60,
+        **second_identity, "di_channel": 1, "capture_fps": 10,
+        "cold_start_duration_ms": 6000, "cold_start_interval_ms": 60,
     })
     assert second.status_code == 200, second.text
     first_row, second_row = machine_client.get(machines_path).json()["data"]["machines"]
@@ -123,11 +100,12 @@ def test_machine_api_saves_defaults_and_partial_changes(machine_client, tmp_path
 ])
 def test_machine_api_reports_invalid_cold_start_field(machine_client, field, value):
     machines_path = "/api/v1/machines"
-    assert machine_client.post(machines_path, json={**MACHINE_IDENTITY, "cold_start_duration_ms": 0}).is_success
+    valid = {**MACHINE_IDENTITY, "di_channel": 0, "cold_start_duration_ms": 0}
+    assert machine_client.post(machines_path, json=valid).is_success
     original = machine_client.get(machines_path).json()["data"]["machines"]
 
     # 关闭抽帧后仍校验间隔，两个写入入口均保留已有机台。
-    payload = {**MACHINE_IDENTITY, "cold_start_duration_ms": 0, field: value}
+    payload = valid | {field: value}
     for method, path in (("POST", machines_path), ("PUT", f"{machines_path}/{original[0]['id']}")):
         response = machine_client.request(method, path, json=payload)
         assert response.status_code == 422

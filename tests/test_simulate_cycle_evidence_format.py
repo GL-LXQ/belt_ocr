@@ -160,6 +160,7 @@ async def test_simulation_preserves_evidence_format_and_injects_frequency(
         "motion_roi_top": 480,
         "motion_roi_bottom": 528,
         "capture_fps": 20.0,
+        "di_channel": None,
         "cold_start_duration_ms": 1500,
         "cold_start_interval_ms": 50,
         "frequency_roi_x": 20,
@@ -196,6 +197,7 @@ async def test_simulation_preserves_evidence_format_and_injects_frequency(
     assert machine_factory.call_args.args[1].frequency_mode == FrequencyMode.ENABLED
     assert machine_factory.call_args.args[0].displacement_filter.motion_band == (480, 528)
     assert machine_factory.call_args.args[0].capture_fps == 20
+    assert machine_factory.call_args.args[0].di_channel is None
     assert machine_factory.call_args.args[0].cold_start_duration_ms == 0
     assert machine_factory.call_args.args[0].frequency_region == (20, 40, 320, 240)
     assert machine_factory.call_args.args[0].frequency_exposure == -7

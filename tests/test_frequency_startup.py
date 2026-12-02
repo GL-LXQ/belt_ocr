@@ -35,7 +35,6 @@ def startup_environment(tmp_path, monkeypatch, request):
         frequency_mode=getattr(request, "param", FrequencyMode.ENABLED),
         template_directory=template_directory,
         modbus_serial_port="TEST-IO",
-        io_machine_channels={"1": 0, "2": 1, "3": 2},
     )
     initialize_database_schema(config.database_path)
     machine_repo = MachineRepo(config.database_path)
@@ -44,6 +43,7 @@ def startup_environment(tmp_path, monkeypatch, request):
             f"机台{machine_number}",
             f"hik-{machine_number}",
             f"usb-{machine_number}",
+            di_channel=machine_number - 1,
             frequency_region=config.default_roi,
             capture_fps=25,
         )

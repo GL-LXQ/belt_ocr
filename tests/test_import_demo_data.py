@@ -67,6 +67,7 @@ def test_single_command_uses_bundled_assets_and_real_overview(isolated, tmp_path
     with client_for(isolated) as client:
         machines = data(client.get("/api/v1/machines"))["machines"]
         assert [bool(machine["enabled"]) for machine in machines] == [True, True, True, False]
+        assert [machine["di_channel"] for machine in machines] == [0, 1, 2, 3]
         settings = load_config(isolated)
         for machine in machines:
             config = MachineService.build_machine_config(machine, settings)

@@ -24,7 +24,7 @@ import {
   TopRight,
 } from '@element-plus/icons-vue'
 import { api, ApiError, errorText } from '../lib/api'
-import type { Configuration, Machine } from '../lib/types'
+import type { Configuration } from '../lib/types'
 import { runtime } from '../composables/useRuntime'
 import StatePanel from '../components/StatePanel.vue'
 
@@ -282,9 +282,9 @@ const navGroups: NavGroupDefinition[] = [
       },
       {
         id: 'section-io',
-        label: 'IO 通信与通道',
+        label: 'IO 通信',
         icon: Connection,
-        keys: [...ioFields.map((field) => field.key), 'io_machine_channels'],
+        keys: ioFields.map((field) => field.key),
       },
       {
         id: frequencySection.id,
@@ -317,7 +317,6 @@ const editable = new Set([
   ...collectSectionKeys(recognitionSection),
   ...ioFields.map((field) => field.key),
   ...collectSectionKeys(frequencySection),
-  'io_machine_channels',
   // 隐藏的相机字段继续随草稿原样保留。
   'camera_line_selector',
   'camera_line_mode',
@@ -329,7 +328,6 @@ const settings = ref<Configuration>({})
 const draft = ref<Configuration>({})
 const revision = ref('')
 const baseline = ref('')
-const machines = ref<Machine[]>([])
 const invalidFields = ref<{ field: string; raw_value: string; message: string }[]>([])
 const loading = ref(false)
 const pendingOperation = ref<'save' | null>(null)
@@ -357,18 +355,6 @@ const locked = computed(() => Boolean(runtime.value?.running))
 const dirtyFieldKeys = computed(() => {
   const modified = new Set<string>()
   for (const key of Object.keys(draft.value)) {
-    if (key === 'io_machine_channels') {
-      const savedMap = (settings.value.io_machine_channels as Record<string, unknown>) || {}
-      const draftMap = (draft.value.io_machine_channels as Record<string, unknown>) || {}
-      const ids = new Set([...Object.keys(savedMap), ...Object.keys(draftMap)])
-      for (const machineId of ids) {
-        if ((draftMap[machineId] ?? null) !== (savedMap[machineId] ?? null)) {
-          modified.add(`io_machine_channels.${machineId}`)
-          modified.add('io_machine_channels')
-        }
-      }
-      continue
-    }
     if (JSON.stringify(draft.value[key]) !== JSON.stringify(settings.value[key])) {
       modified.add(key)
     }
@@ -376,16 +362,10 @@ const dirtyFieldKeys = computed(() => {
   return modified
 })
 
-const dirtyCount = computed(() => {
-  let count = 0
-  for (const key of dirtyFieldKeys.value) {
-    if (key !== 'io_machine_channels') count += 1
-  }
-  return count
-})
-
 const dirtyStatusLabel = computed(() =>
-  dirtyCount.value > 0 ? `有未保存的修改（${dirtyCount.value}）` : '有未保存的修改',
+  dirtyFieldKeys.value.size > 0
+    ? `有未保存的修改（${dirtyFieldKeys.value.size}）`
+    : '有未保存的修改',
 )
 
 interface ReadonlyFieldMeta {
@@ -457,33 +437,9 @@ const frequencyRoiInputs = computed(() => {
   }))
 })
 
-const channels = computed(
-  () => (draft.value.io_machine_channels as Record<string, number | string | null>) || {},
-)
-
-const channelIds = computed(() => [
-  ...new Set([
-    ...Object.keys(channels.value),
-    ...machines.value.map((machine) => String(machine.id)),
-  ]),
-])
-
 /** 判断左侧目录对应分区是否存在未保存修改。 */
 function isSectionDirty(keys: string[]): boolean {
   return keys.some((key) => dirtyFieldKeys.value.has(key))
-}
-
-/** 按机器编号获取机器名称，未在列表中的原绑定保持默认标签。 */
-function getChannelLabel(machineId: string): string {
-  return (
-    machines.value.find((machine) => String(machine.id) === machineId)?.machine_name ||
-    `绑定 · 机器 ${machineId}`
-  )
-}
-
-/** 判断通道编号是否对应当前已登记机器。 */
-function hasMachineRecord(machineId: string): boolean {
-  return machines.value.some((machine) => String(machine.id) === machineId)
 }
 
 /** 格式化只读运行参数的展示文本。 */
@@ -547,7 +503,7 @@ function handleWindowScroll() {
   })
 }
 
-/** 读取配置及机器列表，初始化可编辑草稿。Args: 无。Returns: 无。 */
+/** 读取系统配置并初始化可编辑草稿。 */
 async function load() {
   // 取消旧读取，并准备本次加载状态。
   loadController?.abort()
@@ -561,23 +517,19 @@ async function load() {
   debugReportError.value = ''
 
   try {
-    // 同时读取配置和机器列表，过期请求不更新页面。
-    const [configuration, list] = await Promise.all([
-      api<{
-        settings: Configuration
-        revision: string
-        restart_required: boolean
-        invalid_fields?: { field: string; raw_value: string; message: string }[]
-      }>('/configuration', { signal }),
-      api<{ machines: Machine[] }>('/machines', { signal }),
-    ])
+    // 过期请求不更新页面。
+    const configuration = await api<{
+      settings: Configuration
+      revision: string
+      restart_required: boolean
+      invalid_fields?: { field: string; raw_value: string; message: string }[]
+    }>('/configuration', { signal })
     if (current !== loadGeneration) return
 
     // 保存服务端配置、版本以及待修正字段。
     invalidFields.value = configuration.invalid_fields || []
     settings.value = configuration.settings
     revision.value = configuration.revision
-    machines.value = list.machines
 
     // 从读取结果同步独立的重启状态。
     restartRequired.value = configuration.restart_required
@@ -662,34 +614,6 @@ function updateSwitch(fieldKey: string, value: string | number | boolean) {
 }
 
 /**
- * 更新 DI 草稿并保留清空或异常输入给后端校验。
- * Args: id: 机器编号；value: 输入文字。
- * Returns: 无；草稿通道更新，未保存文件。
- */
-function updateChannel(id: string, value: string) {
-  // 记录当前通道的输入焦点。
-  const inputId = `machine-channel-${id}`
-  const inputWasFocused = document.activeElement?.id === inputId
-
-  // 更新通道草稿并保留空值和异常原文。
-  const updated = { ...channels.value }
-  const numeric = Number(value)
-  updated[id] = value === '' ? null : Number.isFinite(numeric) ? numeric : value
-  draft.value.io_machine_channels = updated
-
-  // 清除已修正通道的错误标记。
-  invalidFields.value = invalidFields.value.filter(
-    (item) => item.field !== `io_machine_channels.${id}` || !Number.isFinite(numeric),
-  )
-
-  // 清除上次操作反馈。
-  message.value = ''
-
-  // 输入类型更新后恢复原通道焦点。
-  if (inputWasFocused) void nextTick(() => document.getElementById(inputId)?.focus())
-}
-
-/**
  * 向后端保存可编辑配置并执行完整校验。
  * Args: 无。
  * Returns: Promise<void>；显示成功、字段错误或版本冲突。
@@ -756,12 +680,7 @@ async function submit() {
     // 表单恢复可编辑后，聚焦服务端或页面指出的字段。
     if (fieldError.value) {
       const field = fieldError.value
-      const inputId =
-        field === frequencyRoiKey
-          ? frequencyRoiInputs.value[0]!.id
-          : field.startsWith('io_machine_channels.')
-            ? `machine-channel-${field.slice('io_machine_channels.'.length)}`
-            : field
+      const inputId = field === frequencyRoiKey ? frequencyRoiInputs.value[0]!.id : field
       await nextTick()
       document.getElementById(inputId)?.focus()
     }
@@ -1109,15 +1028,15 @@ onActivated(() => {
             </div>
           </section>
 
-          <!-- 3. IO 通信与通道（合并 Modbus 参数与机器 DI 通道列表）。 -->
+          <!-- 3. IO 通信。 -->
           <section
             id="section-io"
             class="panel configuration-section configuration-io"
-            aria-label="IO 通信与通道"
+            aria-label="IO 通信"
           >
             <div class="configuration-heading">
               <ElIcon class="config-icon" :size="15"><Connection /></ElIcon>
-              <h2>IO 通信与通道</h2>
+              <h2>IO 通信</h2>
             </div>
 
             <div class="configuration-card-body">
@@ -1145,58 +1064,6 @@ onActivated(() => {
                     <template v-if="field.unit" #suffix>{{ field.unit }}</template>
                   </ElInput>
                 </ElFormItem>
-              </div>
-
-              <!-- 机器与 DI 通道按行列表展示，避免长机台名挤压输入框。 -->
-              <div class="configuration-channels" aria-labelledby="configuration-channels-title">
-                <div class="configuration-channels-heading">
-                  <h3 id="configuration-channels-title">机器与 DI 通道</h3>
-                  <span v-if="channelIds.length" class="configuration-channels-count"
-                    >{{ channelIds.length }} 项</span
-                  >
-                </div>
-                <ElEmpty
-                  v-if="!channelIds.length"
-                  :image-size="48"
-                  description="添加机器后，可在此配置 DI 通道。"
-                />
-                <div v-else class="channel-list">
-                  <ElFormItem
-                    v-for="machineId in channelIds"
-                    :key="machineId"
-                    :for="`machine-channel-${machineId}`"
-                    :error="getFieldError(`io_machine_channels.${machineId}`)"
-                  >
-                    <template #label>
-                      <span class="channel-machine-label">
-                        <span class="machine-id-badge">M{{ machineId }}</span>
-                        <span class="channel-machine-name">{{ getChannelLabel(machineId) }}</span>
-                        <span v-if="!hasMachineRecord(machineId)" class="channel-orphan-tag"
-                          >原绑定</span
-                        >
-                      </span>
-                    </template>
-                    <ElInput
-                      :key="isInvalidField(`io_machine_channels.${machineId}`) ? 'text' : 'number'"
-                      :id="`machine-channel-${machineId}`"
-                      :class="{
-                        'is-field-dirty': dirtyFieldKeys.has(`io_machine_channels.${machineId}`),
-                      }"
-                      :type="isInvalidField(`io_machine_channels.${machineId}`) ? 'text' : 'number'"
-                      step="1"
-                      :model-value="String(channels[machineId] ?? '')"
-                      :aria-label="`机器 ${machineId} DI 通道`"
-                      :aria-invalid="
-                        fieldError === `io_machine_channels.${machineId}` ||
-                        isInvalidField(`io_machine_channels.${machineId}`)
-                      "
-                      placeholder="未绑定"
-                      @update:model-value="updateChannel(machineId, $event)"
-                    >
-                      <template #suffix>DI</template>
-                    </ElInput>
-                  </ElFormItem>
-                </div>
               </div>
             </div>
           </section>
@@ -1974,114 +1841,6 @@ onActivated(() => {
   background-color: var(--mist-surface);
 }
 
-/* 机器与 DI 通道按行列表展示。 */
-.configuration-channels {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding-top: 16px;
-  border-top: 1px solid var(--el-border-color-lighter);
-}
-
-.configuration-channels-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.configuration-channels-heading h3 {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--el-text-color-regular);
-}
-
-.configuration-channels-count {
-  font-size: 12px;
-  color: var(--el-text-color-placeholder);
-}
-
-.channel-list {
-  border: 1px solid var(--mist-border-soft);
-  border-radius: 10px;
-  overflow: hidden;
-  background: var(--mist-surface);
-}
-
-.channel-list :deep(.el-form-item) {
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 11px 15px;
-  border-bottom: 1px solid var(--el-border-color-lighter);
-  transition: background-color var(--motion-state) ease;
-}
-
-.channel-list :deep(.el-form-item:last-child) {
-  border-bottom: 0;
-}
-
-.channel-list :deep(.el-form-item:hover) {
-  background: #f9fbfe;
-}
-
-.channel-list :deep(.el-form-item__label) {
-  flex: 1 1 auto;
-  min-width: 0;
-  margin-bottom: 0;
-  padding: 0;
-}
-
-.channel-list :deep(.el-form-item__content) {
-  flex: 0 0 132px;
-  justify-content: flex-end;
-}
-
-.channel-machine-label {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-}
-
-.machine-id-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 34px;
-  height: 22px;
-  padding: 0 6px;
-  border-radius: 6px;
-  background: #eef3fa;
-  border: 1px solid #dce6f4;
-  color: #3d5678;
-  font-size: 12px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  flex: none;
-}
-
-.channel-machine-name {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--el-text-color-primary);
-  overflow-wrap: anywhere;
-}
-
-.channel-orphan-tag {
-  padding: 1px 7px;
-  border-radius: 5px;
-  background: var(--mist-amber-alert-bg);
-  border: 1px solid var(--mist-amber-alert-border);
-  color: var(--mist-amber-strong);
-  font-size: 11px;
-  line-height: 1.5;
-  flex: none;
-}
-
 .configuration-environment :deep(textarea) {
   overflow-wrap: anywhere;
   resize: none;
@@ -2162,17 +1921,6 @@ onActivated(() => {
 
   .configuration-heading {
     flex-wrap: wrap;
-  }
-
-  .channel-list :deep(.el-form-item) {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 8px;
-  }
-
-  .channel-list :deep(.el-form-item__content) {
-    flex: none;
-    width: 100%;
   }
 }
 </style>

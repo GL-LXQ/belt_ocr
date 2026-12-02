@@ -406,7 +406,7 @@ def write_machines(
     camera_serials = {machine[2] for machine in existing_machines}
     frequency_meter_serials = {machine[3] for machine in existing_machines}
 
-    # 跳过已占用的名称和序列号，补齐四台机器。
+    # 历史样机只补齐名称和相机标识，DI 留空，现场通道仍由操作员分配。
     machine_number = 0
     while len(machine_ids) < 4:
         machine_number += 1
