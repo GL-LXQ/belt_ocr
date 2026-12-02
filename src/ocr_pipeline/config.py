@@ -39,6 +39,7 @@ class OCRConfig(BaseModel):
     det_crop_margin_px: int = Field(default=40, ge=0)
     # 第二次 DET 只合并互为唯一候选的两个碎框。
     second_det_box_merge: SecondDetectionBoxMergeConfig = Field(default_factory=SecondDetectionBoxMergeConfig)
+    second_det_max_height_width_ratio: float = Field(default=1.5, gt=0, strict=True, allow_inf_nan=False)
     text_det_limit_side_len: Optional[int] = 2560
     text_det_limit_type: Optional[str] = "max"
     text_det_thresh: Optional[float] = 0.25

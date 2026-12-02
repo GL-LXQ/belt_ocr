@@ -23,7 +23,6 @@ from ..second_detection_image import prepare_second_detection_image
 from ..types import OCRLine, TextOrientationUnknownError
 
 logger = logging.getLogger(__name__)
-SECOND_DETECTION_MAX_HEIGHT_WIDTH_RATIO = 1.5
 
 
 @dataclass(frozen=True)
@@ -117,6 +116,7 @@ class PaddleOCRBackend:
         )
 
         self._second_det_box_merge = configuration.second_det_box_merge
+        self._second_det_max_height_width_ratio = configuration.second_det_max_height_width_ratio
 
     @staticmethod
     def _payload_from_result(result: Any) -> dict:
@@ -602,7 +602,7 @@ class PaddleOCRBackend:
 
                     # 将超过高宽比门槛的框记为跳过。
                     ratio = height / width
-                    if ratio > SECOND_DETECTION_MAX_HEIGHT_WIDTH_RATIO:
+                    if ratio > self._second_det_max_height_width_ratio:
                         if skipped_boxes is not None:
                             skipped_boxes.append({
                                 "crop_index": crop["crop_index"],
