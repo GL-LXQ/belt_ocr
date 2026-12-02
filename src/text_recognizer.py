@@ -55,6 +55,9 @@ TEXT_CATEGORY_ORDER = {
     "2 位": 4,
 }
 
+LONG_TEXT_SYMBOL_REPLACEMENTS = str.maketrans({"×": "X"})
+
+
 def normalize_text(text: str) -> str:
     """检查单行 REC 原文，合格后去除空白并转为大写。
 
@@ -72,6 +75,9 @@ def _normalize_rec_line(text: str) -> tuple[str, str]:
     """返回可投票的文字，以及按出现顺序去重的非法字符。"""
     compact_text = "".join(text.split())
 
+    # 仅对 >8 位长文本把商标常见的乘号 × 归一为 X，避免短字与 8 位编号被误替换。
+    if len(compact_text) > 8:
+        compact_text = compact_text.translate(LONG_TEXT_SYMBOL_REPLACEMENTS)
     invalid_chars = re.findall(r"[^A-Za-z0-9]", compact_text)
     if invalid_chars:
         return "", "".join(dict.fromkeys(invalid_chars))

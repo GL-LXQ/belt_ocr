@@ -31,6 +31,57 @@ def test_normalize_text_returns_empty_for_text_without_ascii_alphanumeric():
     assert text_recognizer_module.normalize_text(" -_。 ") == ""
 
 
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("2449787 VEGA × 6EPJ1152", "2449787VEGAX6EPJ1152"),
+        ("12345678×", "12345678X"),
+        ("vega × 10×20", "VEGAX10X20"),
+    ],
+)
+def test_normalize_text_maps_multiplication_sign_to_x_for_long_text(text, expected):
+    assert text_recognizer_module.normalize_text(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1234567×",
+        " 1234567 × ",
+        "12×",
+        "1×",
+        "2449/8/ VEGA × 6EPJ1152",
+        "2449787-VEGA × 6EPJ1152",
+    ],
+)
+def test_normalize_text_rejects_multiplication_sign_in_short_or_damaged_lines(text):
+    assert text_recognizer_module.normalize_text(text) == ""
+
+
+def test_long_text_with_multiplication_sign_votes_with_letter_x():
+    recognizer = text_recognizer_module.TextRecognizer.__new__(text_recognizer_module.TextRecognizer)
+    recognizer.final_text_min_confidence = 0.9
+    frame = SimpleNamespace(cycle_id="cycle-1", frame_id="frame-1")
+    frame_results = [{
+        "frame_id": "frame-1",
+        "blocks": [{
+            "lines": [
+                create_recognized_line("2449/8/ VEGA X 6EPJ1152", 0.91, [0, 0, 200, 20]),
+                create_recognized_line("2449787 VEGA × 6EPJ1152", 0.98, [0, 30, 200, 50]),
+                create_recognized_line("2449787 VEGA X 6EPJ1152", 0.96, [0, 60, 200, 80]),
+                create_recognized_line("1234567×", 0.99, [250, 0, 330, 20]),
+                create_recognized_line("1234567A", 0.95, [250, 30, 330, 50]),
+            ],
+        }],
+    }]
+
+    result = recognizer.generate_final_text_and_images(frame_results, (frame,))
+
+    assert result.recognized_lines == ("2449787VEGAX6EPJ1152", "1234567A")
+    assert result.recognized_confidences == (0.98, 0.95)
+    assert result.review_reason is None
+
+
 def test_damaged_line_cannot_supply_confidence_for_valid_line_in_same_block():
     recognizer = text_recognizer_module.TextRecognizer.__new__(text_recognizer_module.TextRecognizer)
     recognizer.final_text_min_confidence = 0.9
