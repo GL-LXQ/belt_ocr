@@ -967,6 +967,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       align-items: center;
       gap: 8px;
       flex-wrap: wrap;
+      max-width: 100%;
     }
 
     .glass-bar {
@@ -977,6 +978,11 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       background: rgba(7, 9, 13, 0.65);
       border: 1px solid rgba(255, 255, 255, 0.09);
       gap: 2px;
+    }
+
+    #layer-controls {
+      max-width: 100%;
+      flex-wrap: wrap;
     }
 
     .glass-btn {
@@ -4087,10 +4093,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           if (mergeText === '—') mergeLink.classList.add('is-muted');
           mergeStack.append(mergeLink);
           if (hasDet2Layer(frame)) {
-            const secondBoxes = det.second_boxes || [];
-            const merged = secondBoxes.filter((box) => box.merged).length;
-            const secondText = `二检 ${secondBoxes.length} 框${merged ? ` · 合并 ${merged}` : ''}`;
-            const secondLink = jump('det2', secondText);
+            const secondLink = jump('det2', formatSecondBoxes(det));
             secondLink.classList.add('overview-sub-btn');
             mergeStack.append(secondLink);
           }
@@ -4421,6 +4424,17 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           || det.second_skipped_boxes?.length || det.second_merge_sources?.length) return true;
         const ocr = state.report?.ocr_final;
         return det.second_detection_completed == null && Array.isArray(det.second_boxes) && !ocr?.orientation_unknown && !ocr?.error;
+      }
+
+      function formatSecondBoxes(det) {
+        const boxes = det.second_boxes || [];
+        const text = `二检 ${boxes.length} 框`;
+        const merged = boxes.filter((box) => box.merged).length;
+        if (merged) return `${text} · 其中 ${merged} 个合并框`;
+        // 合并框可能在后续被跳过，报告仍保留它的原始碎片。
+        if (det.second_merge_sources?.length) return `${text} · 有碎框合并`;
+        if (boxes.length && boxes.every((box) => box.merged === false)) return `${text} · 未合并`;
+        return text;
       }
 
       function hasRecLayer(frame) {
@@ -5330,14 +5344,13 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           if (det) {
             const firstCount = (det.first_polygons || []).length;
             const groupCount = (det.initial_groups || []).length;
-            const secondCount = (det.second_boxes || []).length;
             const filteredCount = (det.filtered_initial_groups || []).length;
             const cropGroupCount = det.full_image_fallback ? 0 : det.crop_groups?.length;
             appendSummaryPart('一检原始框', firstCount);
             appendSummaryPart('初步文字组', groupCount, filteredCount ? `（尺寸滤除 ${filteredCount}）` : '');
             appendSummaryPart('第一次合并文字组', countText(cropGroupCount));
             if (det.full_image_fallback) appendSummaryPart('整图兜底');
-            appendSummaryPart('二检框', hasDet2Layer(frame) ? secondCount : '—');
+            appendSummaryPart(hasDet2Layer(frame) ? formatSecondBoxes(det) : '二检框 —');
             if ((det.second_skipped_boxes || []).length) {
               appendSummaryPart('跳过', det.second_skipped_boxes.length);
             }
@@ -5576,10 +5589,15 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         const effectiveLayer = resolveEffectiveLayer(frame);
         el('layer-none').classList.toggle('active', effectiveLayer === 'none');
         el('layer-screen').classList.toggle('active', effectiveLayer === 'screen');
-        el('layer-det1').disabled = !det1Ready;
-        el('layer-det1').classList.toggle('active', effectiveLayer === 'det1');
-        el('layer-det2').disabled = !det2Ready;
-        el('layer-det2').classList.toggle('active', effectiveLayer === 'det2');
+        const firstBoxes = frame.ocr?.detection?.first_polygons;
+        const det1Button = el('layer-det1');
+        det1Button.textContent = det1Ready && firstBoxes ? `一检 ${firstBoxes.length} 框` : '一检';
+        det1Button.disabled = !det1Ready;
+        det1Button.classList.toggle('active', effectiveLayer === 'det1');
+        const det2Button = el('layer-det2');
+        det2Button.textContent = det2Ready ? formatSecondBoxes(frame.ocr.detection) : '二检';
+        det2Button.disabled = !det2Ready;
+        det2Button.classList.toggle('active', effectiveLayer === 'det2');
         el('layer-rec').disabled = !recReady;
         el('layer-rec').classList.toggle('active', effectiveLayer === 'rec');
 

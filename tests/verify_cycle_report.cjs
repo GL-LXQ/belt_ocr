@@ -137,6 +137,10 @@ for (const [frame, expected] of [
 }
 
 const polygon = [[10, 10], [40, 10], [40, 35], [10, 35]];
+const fragments = [
+  [[50, 10], [65, 10], [65, 35], [50, 35]],
+  [[70, 10], [90, 10], [90, 35], [70, 35]],
+];
 const firstGroup = { bbox: [10, 10, 40, 35], width: 30, height: 25, box_count: 1 };
 const detection = {
   first_polygons: [polygon],
@@ -145,8 +149,30 @@ const detection = {
   crop_groups: [{ x1: 10, x2: 60, width: 50, box_count: 2 }],
   crops: [{ x1: 0, x2: 80, width: 80 }],
   second_detection_completed: true,
-  second_boxes: [{ polygon, merged: true }],
+  second_boxes: [
+    { polygon, merged: false },
+    { polygon: [[50, 10], [90, 10], [90, 35], [50, 35]], merged: true, source_count: 2 },
+  ],
+  second_merge_sources: fragments,
 };
+
+for (const [detection, expected] of [
+  [{ second_boxes: [{ polygon, merged: false }] }, '二检 1 框 · 未合并'],
+  [{ second_boxes: [{ polygon }] }, '二检 1 框'],
+  [{ second_detection_completed: true, second_boxes: [] }, '二检 0 框'],
+  [{ second_boxes: [], second_merge_sources: fragments }, '二检 0 框 · 有碎框合并'],
+]) {
+  renderReport({ frames: [{ ...ocrFrame, ocr: { lines: [], detection } }] }, ({ find, click, assertFrame }) => {
+    const link = '#overview-qualified-frames button[data-layer="det2"]';
+    assert.equal(find(link).textContent, expected);
+    click(link);
+    assertFrame(1, 'det2');
+    assert.equal(find('#layer-det1').textContent, '一检');
+    assert.equal(find('#layer-det2').textContent, expected);
+    assert.ok(find('#readout-card .ocr-strip-summary').textContent.includes(expected));
+  });
+}
+
 const winner = { normalized_text: '1234567A', confidence: 0.99, bbox: [10, 10, 40, 35], status: 'evidence' };
 const runner = { normalized_text: '7654321A', confidence: 0.98, bbox: [10, 10, 40, 35], status: 'adopted' };
 const displacement = { shift_x: 117, response: 0.8, baseline_frame_index: 2, decision: 'keep_shifted' };
@@ -245,7 +271,7 @@ const fullReport = {
         lines: [],
         detection: {
           ...detection, first_polygons: [], initial_groups: [], crop_groups: [], full_image_fallback: true,
-          second_detection_completed: false, second_boxes: [],
+          second_detection_completed: false, second_boxes: [], second_merge_sources: [],
         },
         orientation: { direction: null, reason: '无有效组' },
       },
@@ -289,7 +315,7 @@ renderReport(fullReport, ({ find, all, click, tab, assertFrame }) => {
   const second = `${qualified} tr[data-frame-index="2"]`;
   assert.deepEqual(all(`${qualified} tbody tr`).map((row) => row.dataset.frameIndex), ['2', '3', '7', '8']);
   assert.match(find(`${second} td:nth-child(3)`).textContent, /1 组 · 尺寸滤除 1/);
-  assert.match(find(`${second} td:nth-child(4)`).textContent, /1 组 · 10–60 \(50px\).*二检 1 框 · 合并 1/);
+  assert.match(find(`${second} td:nth-child(4)`).textContent, /1 组 · 10–60 \(50px\).*二检 2 框 · 其中 1 个合并框/);
   assert.equal(find(`${second} td:nth-child(5)`).textContent, '0° · 代表');
   assert.equal(find(`${second} .overview-rec-hit`).textContent, '1234567A');
   assert.equal(find(`${second} .overview-rec-other`).textContent, '7654321A');
@@ -333,12 +359,18 @@ renderReport(fullReport, ({ find, all, click, tab, assertFrame }) => {
     tab('overview');
     click(`${second} td:nth-child(${column}) button[data-layer="${layer}"]`);
     assertFrame(2, layer, 'evidence');
+    assert.equal(find('#layer-det1').textContent, '一检 1 框');
+    assert.equal(find('#layer-det2').textContent, '二检 2 框 · 其中 1 个合并框');
+    if (layer === 'det2') {
+      assert.equal(all('#current-overlay .svg-det2-source').length, 2);
+      assert.equal(all('#current-overlay .svg-det2-merged').length, 1);
+    }
   }
   tab('overview');
   click('[data-metric="direction"] .jump-pill');
   assertFrame(2, 'det1', 'evidence');
   assert.match(find('#readout-card .ocr-strip-summary').textContent,
-    /一检原始框 1.*初步文字组 1.*第一次合并文字组 1.*二检框 1/);
+    /一检原始框 1.*初步文字组 1.*第一次合并文字组 1.*二检 2 框 · 其中 1 个合并框/);
   assert.equal(find('.svg-crop-band').getAttribute('width'), '80');
 
   tab('overview');
@@ -347,6 +379,8 @@ renderReport(fullReport, ({ find, all, click, tab, assertFrame }) => {
   tab('overview');
   click(`${qualified} tr[data-frame-index="8"] td:nth-child(6) button`);
   assertFrame(8, 'screen');
+  assert.equal(find('#layer-det1').textContent, '一检 0 框');
+  assert.equal(find('#layer-det2:disabled').textContent, '二检');
   assert.ok(find('#layer-rec:disabled'));
 });
 
