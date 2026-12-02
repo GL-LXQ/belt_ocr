@@ -93,7 +93,7 @@ def test_two_point_boxes_do_not_create_nonfinite_coordinates():
 
 @pytest.mark.parametrize(
     "right_left,right_top,expected_count",
-    [(130, 0, 1), (130.01, 0, 2), (80, 0, 1), (79.99, 0, 2), (110, 11, 1), (110, 11.01, 2)],
+    [(130, 0, 1), (130.01, 0, 2), (65, 0, 1), (64.99, 0, 2), (110, 11, 1), (110, 11.01, 2)],
 )
 def test_exact_thresholds_are_inclusive(right_left, right_top, expected_count):
     polygons = [create_polygon(0, 100), create_polygon(right_left, right_left + 100, right_top, right_top + 20)]
@@ -165,7 +165,7 @@ def test_default_and_yaml_configuration_use_confirmed_parameters():
         "enabled": True,
         "min_vertical_overlap_ratio": 0.45,
         "max_horizontal_gap_ratio": 1.5,
-        "max_horizontal_overlap_ratio": 0.20,
+        "max_horizontal_overlap_ratio": 0.35,
     }
     assert OCRConfig().second_det_box_merge.model_dump() == expected
     assert load_ocr_pipeline_config(configuration_path).ocr.second_det_box_merge.model_dump() == expected

@@ -14,7 +14,7 @@ class SecondDetectionBoxMergeConfig(BaseModel):
     enabled: StrictBool = True
     min_vertical_overlap_ratio: float = Field(default=0.45, ge=0, le=1, strict=True, allow_inf_nan=False)
     max_horizontal_gap_ratio: float = Field(default=1.5, ge=0, strict=True, allow_inf_nan=False)
-    max_horizontal_overlap_ratio: float = Field(default=0.20, ge=0, le=1, strict=True, allow_inf_nan=False)
+    max_horizontal_overlap_ratio: float = Field(default=0.35, ge=0, le=1, strict=True, allow_inf_nan=False)
 
 
 class OCRConfig(BaseModel):

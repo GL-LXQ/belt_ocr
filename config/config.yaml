@@ -12,7 +12,7 @@ camera:
     D:\develop\other\MVS_Win_STD_5.1.1_261015\MVS\Development                             # Windows 海康 MVS SDK 的 Development 目录，保留供工控机使用。
   # Windows 开发目录需含 Samples/Python/MvImport。macOS 无 Python 绑定时使用 MVS 4.7 的系统 Framework。
   mvs_dll_directory: null   # 可选动态库目录，默认按平台安装位置查找。
-  capture_qualified_frame_count: 24   # 主力图达到该数量时停拍，OCR 最多处理同样数量的主力图和备用图。
+  capture_qualified_frame_count: 32   # 主力图达到该数量时停拍，OCR 最多处理同样数量的主力图和备用图。
   capture_timeout_ms: 5000   # 等待主力图满额的采集安全超时时间，单位毫秒
   camera_timeout_ms: 50    # 每次等待相机返回一帧的超时时间，单位毫秒
   camera_pixel_format: Mono8    # 相机输出格式；Mono8 表示 8 位灰度图。
@@ -53,7 +53,7 @@ ocr:
     enabled: true    # 合并第二次 DET 中互为唯一候选的两个碎框。
     min_vertical_overlap_ratio: 0.45    # 上下重叠占较矮投影框高度的最低比例。
     max_horizontal_gap_ratio: 1.5    # 左右间距最多为较高投影框高度的倍数。
-    max_horizontal_overlap_ratio: 0.20    # 左右重叠占较窄投影框宽度的最高比例。
+    max_horizontal_overlap_ratio: 0.35    # 左右重叠占较窄投影框宽度的最高比例。
   second_det_max_height_width_ratio: 1.2    # 二检框高/宽超过此值时跳过 REC，等于时放行。
   text_det_limit_side_len: 1280    # 文字检测前的图片尺寸限制；配合下方 max，长边最多按 1280 像素处理。
   text_det_limit_type: max    # 图片尺寸限制方式；max 表示限制最长边。
