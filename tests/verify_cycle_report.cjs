@@ -63,6 +63,25 @@ function renderReport(data, check) {
 
 const failed = { executed: true, error: 'OCR 断管' };
 const failureText = 'OCR失败，未取得结果';
+
+// 旧报告保留当轮淘汰决定，新报告使用归一化之后实际拒绝的字符。
+const recExamples = [
+  ['2449/8/ VEGA X 6EPJ1152', '', 'invalid_length', undefined, '格式 · 含 /'],
+  ['2449787 VEGA × 6EPJ1152', '', 'invalid_length', undefined, '格式 · 含 ×'],
+  ['2449787 VEGA X 6EPJ1152', '2449787VEGAX6EPJ1152', 'adopted', undefined, '采纳'],
+  ['2449/8/ VEGA × 6EPJ1152', '', 'invalid_format', '/', '格式 · 含 /'],
+  ['1/×/4', '', 'invalid_format', '/×', '格式 · 含 /、×'],
+  ['1234', '1234', 'invalid_length', undefined, '长度'],
+  ['  ', '', 'invalid_length', undefined, '长度'],
+  ['12A', '12A', 'invalid_format', undefined, '格式'],
+];
+const recLines = recExamples.map(([raw_text, normalized_text, status, invalid_chars]) => ({
+  raw_text, normalized_text, status, invalid_chars, confidence: 0.96, bbox: [10, 10, 40, 35],
+}));
+renderReport({ frames: [{ ...ocrFrame, ocr: { lines: recLines } }] }, ({ all }) => {
+  assert.deepEqual(all('.ocr-item .ocr-status').map((label) => label.textContent), recExamples.map((row) => row[4]));
+});
+
 renderReport({ frames: [ocrFrame], capture: captureWithReadback, ocr_final: failed }, ({ find, click, tab, assertFrame }) => {
   assert.doesNotMatch(find('#cycle-facts').textContent, /共拍|总耗时|拍照|帧率/);
   assert.match(find('#cycle-facts').textContent, /OCR 失败/);

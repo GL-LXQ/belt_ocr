@@ -197,6 +197,8 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path, 
                     {"text": "BELT20260414A", "bbox": [100, 40, 380, 75], "confidence": 0.94},
                     {"text": "001", "bbox": [410, 40, 470, 75], "confidence": 0.98},
                     {"text": "12A", "bbox": [520, 40, 570, 75], "confidence": 0.96},
+                    {"text": "1/×/4", "bbox": [520, 80, 570, 115], "confidence": 0.98},
+                    {"text": "1234", "bbox": [520, 120, 570, 155], "confidence": 0.98},
                     {"text": "14", "bbox": [600, 40, 640, 75], "confidence": 0.72},
                     {"text": "1234567A", "bbox": [750, 40, 950, 75], "confidence": 0.98},
                 ],
@@ -451,6 +453,10 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path, 
         assert ("001", "evidence") in frame_3_statuses
         assert ("BELT20260414A", "adopted") in frame_3_statuses
         assert ("12A", "invalid_format") in frame_3_statuses
+        assert ("1/×/4", "invalid_format") in frame_3_statuses
+        invalid_line = next(line for line in frames_by_index[3]["ocr"]["lines"] if line["raw_text"] == "1/×/4")
+        assert invalid_line["invalid_chars"] == "/×"
+        assert ("1234", "invalid_length") in frame_3_statuses
         assert ("14", "low_confidence") in frame_3_statuses
 
         frame_5_statuses = {

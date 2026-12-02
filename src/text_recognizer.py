@@ -64,9 +64,18 @@ def normalize_text(text: str) -> str:
     Returns:
         规范化文字。含白名单外字符或没有有效文字时返回空串。
     """
-    if re.search(r"[^A-Za-z0-9\s]", text):
-        return ""
-    return "".join(text.split()).upper()
+    normalized_text, _ = _normalize_rec_line(text)
+    return normalized_text
+
+
+def _normalize_rec_line(text: str) -> tuple[str, str]:
+    """返回可投票的文字，以及按出现顺序去重的非法字符。"""
+    compact_text = "".join(text.split())
+
+    invalid_chars = re.findall(r"[^A-Za-z0-9]", compact_text)
+    if invalid_chars:
+        return "", "".join(dict.fromkeys(invalid_chars))
+    return compact_text.upper(), ""
 
 
 @dataclass
@@ -1072,9 +1081,14 @@ class TextRecognizer:
                     continue
 
                 # 清洗文字并检查类别格式。
-                recognized_text = normalize_text(raw_text)
+                recognized_text, invalid_chars = _normalize_rec_line(raw_text)
                 if debug_entry is not None:
                     debug_entry["normalized_text"] = recognized_text
+                if invalid_chars:
+                    if debug_entry is not None:
+                        debug_entry["status"] = "invalid_format"
+                        debug_entry["invalid_chars"] = invalid_chars
+                    continue
                 character_length = len(recognized_text)
                 if character_length <= 8 and character_length not in (8, 3, 2):
                     if debug_entry is not None:

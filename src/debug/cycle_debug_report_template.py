@@ -4457,6 +4457,21 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         return state.hoveredOcrIndex != null ? state.hoveredOcrIndex : state.pinnedOcrIndex;
       }
 
+      function formatOcrStatus(line) {
+        let invalidChars = line.invalid_chars;
+        // 旧报告把含非法字符的原文清空后记为「长度」，仅还原当时的淘汰原因。
+        if (line.status === 'invalid_length' && line.normalized_text === '') {
+          const symbols = line.raw_text?.match(/[^A-Za-z0-9\p{White_Space}\u001c-\u001f]/gu);
+          invalidChars = [...new Set(symbols)].join('');
+        }
+        if (invalidChars) return `格式 · 含 ${[...invalidChars].join('、')}`;
+        if (line.status === 'column_filtered' && line.column_id != null) {
+          if (line.column_tied) return `列${line.column_id}·平票`;
+          return line.column_winner ? `列${line.column_id}·${line.column_winner}胜` : `列${line.column_id}`;
+        }
+        return OCR_STATUS_LABELS[line.status] || line.status;
+      }
+
       // 仅同步 REC 图框与识别条高亮状态，避免悬停时重建 DOM 导致闪烁。
       function syncOcrHighlight() {
         const activeIdx = getActiveOcrIndex();
@@ -5403,13 +5418,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
 
               const st = document.createElement('span');
               st.className = 'ocr-status';
-              if (item.status === 'column_filtered' && item.column_id != null) {
-                st.textContent = item.column_tied
-                  ? `列${item.column_id}·平票`
-                  : (item.column_winner ? `列${item.column_id}·${item.column_winner}胜` : `列${item.column_id}`);
-              } else {
-                st.textContent = OCR_STATUS_LABELS[item.status] || item.status;
-              }
+              st.textContent = formatOcrStatus(item);
 
               chip.append(txt, conf, st);
               chip.addEventListener('click', () => {
