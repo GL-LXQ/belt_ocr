@@ -441,6 +441,14 @@ def test_second_pass_discards_degenerate_regions_before_cropping_and_diagnostics
     assert all(np.isfinite(polygon).all() for polygon in merge["raw_polygons"])
     diagnostics = build_worker_cycle_diagnostics(["frame-1"], [(image, {})], events)
     frame = diagnostics["per_frame_detection"]["frame-1"]
+    second_pass = next(
+        event for event in events if event["stage"] == "detection_pass" and event["pass_name"] == "second"
+    )
+    inverse = np.asarray(second_pass["preprocessing"]["inverse_transform"])
+    np.testing.assert_array_equal(
+        frame["second_raw_polygons"],
+        [cv2.transform(polygon[None], inverse)[0] for polygon in finite_polygons],
+    )
     assert len(frame["second_boxes"]) == 1
     assert frame["second_merge_sources"] == frame["second_skipped_boxes"] == []
 
@@ -599,6 +607,7 @@ def test_second_pass_splits_rows_before_merge_and_ratio_filter(create_backend, d
 
     diagnostics = build_worker_cycle_diagnostics(["frame-1"], [(image, metadata)], events)
     frame = diagnostics["per_frame_detection"]["frame-1"]
+    assert frame["second_raw_polygons"] == [restore_for_report(polygon) for polygon in raw_polygons]
     assert len(frame["second_boxes"]) == summary["box_count"]
     expected_merge_sources = [
         restore_for_report(split_polygons[index])

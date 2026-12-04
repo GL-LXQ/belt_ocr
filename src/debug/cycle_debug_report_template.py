@@ -1343,7 +1343,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       vector-effect: non-scaling-stroke;
     }
 
-    .svg-det2-box {
+    .svg-det2-raw, .svg-det2-box {
       fill: rgba(56, 189, 248, 0.13);
       stroke: #38bdf8;
       stroke-width: 1.6;
@@ -3265,12 +3265,14 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
                   <button id="layer-none" class="glass-btn" type="button" title="隐藏叠层（快捷键 1）">无</button>
                   <button id="layer-screen" class="glass-btn active" type="button" title="初筛与位移标注（快捷键 2）">初筛</button>
                   <button id="layer-det1" class="glass-btn" type="button" title="第一次检测与文字组（快捷键 3）">一检</button>
+                  <button id="layer-det2-raw" class="glass-btn is-det2-toggle" type="button"
+                          title="第二次检测原始框（快捷键 4）" disabled>二检</button>
                   <button id="layer-det2-split" class="glass-btn is-det2-toggle" type="button"
-                          title="第二次检测拆框（快捷键 4）" disabled>二检拆框</button>
+                          title="第二次检测拆框（快捷键 5）" disabled>拆框</button>
                   <button id="layer-det2" class="glass-btn is-det2-toggle" type="button"
-                          title="第二次检测合框（快捷键 5）">二检合框</button>
+                          title="第二次检测合框（快捷键 6）">合框</button>
                   <button id="layer-rec" class="glass-btn is-ocr-toggle" type="button"
-                          title="文字识别与终选框（快捷键 6）">REC</button>
+                          title="文字识别与终选框（快捷键 7）">REC</button>
                 </div>
                 <div class="glass-bar" aria-label="光学辅助工具">
                   <button id="tool-loupe" class="glass-btn" type="button" title="精密光学放大镜（快捷键 Z，滚轮调倍）">
@@ -4047,7 +4049,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           metaNode: qualified.length ? `${qualified.length} 帧` : null,
         });
         const { wrap, body } = createOverviewTable(
-          ['帧号 / 时间', '位移距离 (px)', '一检文字组', '第一次合并文字组', '方向判定', '二检拆 / 合', '最终结果映射'],
+          ['帧号 / 时间', '位移距离 (px)', '一检文字组', '第一次合并文字组', '方向判定', '二检 / 拆框 / 合框', '最终结果映射'],
           'overview-qualified'
         );
         const finalTexts = new Set(report.ocr_final?.recognized_lines || []);
@@ -4142,17 +4144,22 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           else if (orientationText === '—' || orientationText === '弃权') orientLink.classList.add('is-muted');
           row.insertCell().append(orientLink);
 
-          // 6. 保留所有已完成二检的入口，标记实际拆框或合框的帧。
+          // 6. 按二检、拆框、合框顺序显示入口，标记实际变动。
           const secondCell = row.insertCell();
           const secondStack = document.createElement('div');
           secondStack.className = 'overview-cell-stack';
+          if (hasDet2RawLayer(frame)) {
+            const rawLink = jump('det2-raw', `二检 ${det.second_raw_polygons.length} 框`);
+            rawLink.classList.add('overview-sub-btn');
+            secondStack.append(rawLink);
+          }
           if (hasDet2SplitLayer(frame)) {
             const splitLink = jump('det2-split', formatSecondSplitChanges(det));
             splitLink.classList.add('overview-sub-btn', 'is-count-pill');
             secondStack.append(splitLink);
           }
           if (hasDet2Layer(frame)) {
-            const mergeLink = jump('det2', formatSecondBoxes(det, '二检合框'));
+            const mergeLink = jump('det2', formatSecondBoxes(det));
             mergeLink.classList.add('overview-sub-btn');
             if (det.second_merge_sources?.length || det.second_boxes?.some((box) => box.merged)) {
               mergeLink.classList.add('is-count-pill');
@@ -4470,6 +4477,10 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           || det.initial_groups?.length || det.filtered_initial_groups?.length || det.crops?.length);
       }
 
+      function hasDet2RawLayer(frame) {
+        return Array.isArray(frame?.ocr?.detection?.second_raw_polygons);
+      }
+
       function hasDet2SplitLayer(frame) {
         return Boolean(frame?.ocr?.detection?.second_split_changes?.length);
       }
@@ -4490,9 +4501,9 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         return det.second_detection_completed == null && Array.isArray(det.second_boxes) && !ocr?.orientation_unknown && !ocr?.error;
       }
 
-      function formatSecondBoxes(det, label = '二检') {
+      function formatSecondBoxes(det) {
         const boxes = det.second_boxes || [];
-        const text = `${label} ${boxes.length} 框`;
+        const text = `合框 ${boxes.length} 框`;
         const merged = boxes.filter((box) => box.merged).length;
         if (merged) return `${text} · 其中 ${merged} 个合并框`;
         // 合并框可能在后续被跳过，报告仍保留它的原始碎片。
@@ -4511,6 +4522,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       function resolveEffectiveLayer(frame) {
         if (state.activeLayer === 'none') return 'none';
         if (state.activeLayer === 'det1') return hasDet1Layer(frame) ? 'det1' : 'screen';
+        if (state.activeLayer === 'det2-raw') return hasDet2RawLayer(frame) ? 'det2-raw' : 'screen';
         if (state.activeLayer === 'det2-split') {
           if (hasDet2SplitLayer(frame)) return 'det2-split';
           // 保留拆框层的选择，翻到有变动的帧时自动回到拆框层。
@@ -4869,6 +4881,12 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         });
       }
 
+      function renderDet2RawOverlay(group, frame) {
+        for (const polygon of frame.ocr.detection.second_raw_polygons) {
+          group.append(createSvg('polygon', { points: pointsToSvgAttr(polygon), class: 'svg-det2-raw' }));
+        }
+      }
+
       function renderDet2SplitOverlay(group, frame) {
         const changes = frame.ocr.detection.second_split_changes;
 
@@ -4925,7 +4943,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
             class: item.merged ? 'svg-det2-merged' : 'svg-det2-box',
           });
           const title = createSvg('title');
-          title.textContent = item.merged ? `合并二检框（${item.source_count} 碎片）` : '二检框';
+          title.textContent = item.merged ? `合并框（${item.source_count} 碎片）` : '普通框';
           poly.append(title);
           group.append(poly);
         });
@@ -5009,6 +5027,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           if (det.full_image_fallback) {
             items.push({ swatch: 'is-group-filtered', label: '整图兜底' });
           }
+        } else if (effectiveLayer === 'det2-raw') {
+          items.push({ swatch: 'is-det1', label: `二检原始框 (${det.second_raw_polygons.length})` });
         } else if (effectiveLayer === 'det2-split') {
           const changes = det.second_split_changes;
           let splitCount = 0;
@@ -5026,7 +5046,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           if ((det.second_merge_sources || []).length) {
             items.push({ swatch: 'is-det2-source', label: `合并前碎片 (${det.second_merge_sources.length})` });
           }
-          items.push({ swatch: 'is-det1', label: `二检框 (${secondBoxes.length - mergedCount})` });
+          items.push({ swatch: 'is-det1', label: `普通框 (${secondBoxes.length - mergedCount})` });
           if (mergedCount) {
             items.push({ swatch: 'is-det2-merged', label: `合并框 (${mergedCount})` });
           }
@@ -5478,15 +5498,13 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
             }
           }
           if (det) {
+            if (hasDet2RawLayer(frame)) {
+              appendSummaryPart('二检', det.second_raw_polygons.length, ' 框');
+            }
             if (hasDet2SplitLayer(frame)) {
               appendSummaryPart(formatSecondSplitChanges(det));
             }
-            if (hasDet2Layer(frame)) {
-              const hasSplitData = Array.isArray(det.second_split_changes);
-              appendSummaryPart(formatSecondBoxes(det, hasSplitData ? '二检合框' : '二检'));
-            } else {
-              appendSummaryPart('二检框 —');
-            }
+            appendSummaryPart(hasDet2Layer(frame) ? formatSecondBoxes(det) : '合框 —');
             if ((det.second_skipped_boxes || []).length) {
               appendSummaryPart('比例跳过', det.second_skipped_boxes.length);
             }
@@ -5705,6 +5723,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         el('source-enhanced').classList.toggle('active', effectiveSource === 'enhanced');
 
         const det1Ready = hasDet1Layer(frame);
+        const det2RawReady = hasDet2RawLayer(frame);
         const det2SplitReady = hasDet2SplitLayer(frame);
         const det2Ready = hasDet2Layer(frame);
         const recReady = hasRecLayer(frame);
@@ -5716,13 +5735,17 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         det1Button.textContent = det1Ready && firstBoxes ? `一检 ${firstBoxes.length} 框` : '一检';
         det1Button.disabled = !det1Ready;
         det1Button.classList.toggle('active', effectiveLayer === 'det1');
+        const det2RawButton = el('layer-det2-raw');
+        det2RawButton.textContent = det2RawReady ? `二检 ${frame.ocr.detection.second_raw_polygons.length} 框` : '二检';
+        det2RawButton.disabled = !det2RawReady;
+        det2RawButton.classList.toggle('active', effectiveLayer === 'det2-raw');
         const det2SplitButton = el('layer-det2-split');
         const splitChanges = frame.ocr?.detection?.second_split_changes;
-        det2SplitButton.textContent = Array.isArray(splitChanges) && !det2SplitReady ? '二检拆框 · 无变动' : '二检拆框';
+        det2SplitButton.textContent = Array.isArray(splitChanges) && !det2SplitReady ? '拆框 · 无变动' : '拆框';
         det2SplitButton.disabled = !det2SplitReady;
         det2SplitButton.classList.toggle('active', effectiveLayer === 'det2-split');
         const det2Button = el('layer-det2');
-        det2Button.textContent = det2Ready ? formatSecondBoxes(frame.ocr.detection, '二检合框') : '二检合框';
+        det2Button.textContent = det2Ready ? formatSecondBoxes(frame.ocr.detection) : '合框';
         det2Button.disabled = !det2Ready;
         det2Button.classList.toggle('active', effectiveLayer === 'det2');
         el('layer-rec').disabled = !recReady;
@@ -5796,6 +5819,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           }
         } else if (effectiveLayer === 'det1') {
           renderDet1Overlay(curOverlay, frame, width, height);
+        } else if (effectiveLayer === 'det2-raw') {
+          renderDet2RawOverlay(curOverlay, frame);
         } else if (effectiveLayer === 'det2-split') {
           renderDet2SplitOverlay(curOverlay, frame);
         } else if (effectiveLayer === 'det2') {
@@ -5825,7 +5850,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         btn.append(label || (frame ? `#${padFrame(frame.frame_index)} ↗` : frameId));
         if (frame) {
           const layerHint = {
-            screen: '初筛', det1: '一检文字组', 'det2-split': '二检拆框', det2: '二检合框', rec: '识别框',
+            screen: '初筛', det1: '一检文字组', 'det2-raw': '二检原框',
+            'det2-split': '拆框', det2: '合框', rec: '识别框',
           }[targetLayer];
           btn.title = `跳转到第 ${padFrame(frame.frame_index)} 帧并查看${layerHint}`;
           btn.addEventListener('click', () => jumpToFrame(frame, targetLayer));
@@ -6428,6 +6454,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         el('layer-none').addEventListener('click', () => setActiveLayer('none'));
         el('layer-screen').addEventListener('click', () => setActiveLayer('screen'));
         el('layer-det1').addEventListener('click', () => setActiveLayer('det1'));
+        el('layer-det2-raw').addEventListener('click', () => setActiveLayer('det2-raw'));
         el('layer-det2-split').addEventListener('click', () => setActiveLayer('det2-split'));
         el('layer-det2').addEventListener('click', () => setActiveLayer('det2'));
         el('layer-rec').addEventListener('click', () => setActiveLayer('rec'));
@@ -6478,11 +6505,13 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
             setActiveLayer('screen');
           } else if (event.key === '3' && hasDet1Layer(currentFrame)) {
             setActiveLayer('det1');
-          } else if (event.key === '4' && hasDet2SplitLayer(currentFrame)) {
+          } else if (event.key === '4' && hasDet2RawLayer(currentFrame)) {
+            setActiveLayer('det2-raw');
+          } else if (event.key === '5' && hasDet2SplitLayer(currentFrame)) {
             setActiveLayer('det2-split');
-          } else if (event.key === '5' && hasDet2Layer(currentFrame)) {
+          } else if (event.key === '6' && hasDet2Layer(currentFrame)) {
             setActiveLayer('det2');
-          } else if (event.key === '6' && hasRecLayer(currentFrame)) {
+          } else if (event.key === '7' && hasRecLayer(currentFrame)) {
             setActiveLayer('rec');
           } else if ((event.key === 'e' || event.key === 'E') && currentFrame && currentFrame.enhanced_image_path) {
             setImageSource(state.imageSource === 'enhanced' ? 'raw' : 'enhanced');

@@ -925,6 +925,16 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
                 },
             })
             diagnostic_callback({
+                "stage": "detection_pass",
+                "pass_name": "second",
+                "status": "success",
+                "elapsed_ms": 0.0,
+                "image_indices": [1],
+                "crop_index": 0,
+                "preprocessing": {"inverse_transform": [[1, 0, 0], [0, 1, 0]]},
+                "polygons_by_image": [[]],
+            })
+            diagnostic_callback({
                 "stage": "second_detection_box_split",
                 "image_index": 1,
                 "crop_index": 0,
@@ -1006,6 +1016,12 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
         "crop_margin_px": 40,
     }
     assert frame0_det["second_detection_completed"] is True
+    assert frame0_det["second_raw_polygons"] == [
+        [[3, 18], [8, 18], [8, 38], [3, 38]],
+        [[9, 18], [15, 18], [15, 26], [9, 26]],
+        [[10, 18], [15, 18], [15, 30], [10, 30]],
+        [[16, 22], [22, 22], [22, 30], [16, 30]],
+    ]
     assert frame0_det["second_split_changes"] == [
         {
             "kind": "split",
@@ -1041,11 +1057,13 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
     assert frame1_det["crop_groups"] == []
     assert frame1_det["crops"] == [{"x1": 2, "x2": 32, "width": 30}]
     assert frame1_det["second_detection_completed"] is True
+    assert frame1_det["second_raw_polygons"] == []
     assert frame1_det["second_split_changes"] == []
     assert frame1_det["second_boxes"] == []
     frame2_det = payload["per_frame_detection"]["frame-2"]
     assert "crop_groups" not in frame2_det
     assert frame2_det["second_detection_completed"] is False
+    assert "second_raw_polygons" not in frame2_det
     assert "second_split_changes" not in frame2_det
 
     # 核对判向摘要和阶段耗时。

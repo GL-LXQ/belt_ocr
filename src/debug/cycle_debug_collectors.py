@@ -119,7 +119,18 @@ def build_worker_cycle_diagnostics(
                 preprocessing = event.get("preprocessing") or {}
                 transform = preprocessing.get("inverse_transform")
                 if image_indices and crop_index is not None and transform is not None:
-                    inverse_transforms[(image_indices[0], crop_index)] = transform
+                    image_index = image_indices[0]
+                    inverse_transforms[(image_index, crop_index)] = transform
+
+                    # 每个裁剪组在拆框前追加原框，成功零框也留下空列表。
+                    polygons_by_image = event.get("polygons_by_image")
+                    if polygons_by_image and 0 <= image_index < len(cycle_frames):
+                        frame_record = per_frame_detection[cycle_frames[image_index]]
+                        raw_polygons = frame_record.setdefault("second_raw_polygons", [])
+                        metadata = metadatas[image_index]
+                        raw_polygons.extend(
+                            _restore_polygon_to_roi(polygon, metadata, transform) for polygon in polygons_by_image[0]
+                        )
         elif stage == "detection_crop_plan":
             image_index = event.get("image_index")
             plan = event.get("plan") or {}

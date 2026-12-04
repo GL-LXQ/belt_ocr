@@ -224,13 +224,21 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path, 
         "source_polygon": [[410, 20], [470, 20], [470, 75], [410, 75]],
         "output_polygons": [[[410, 40], [470, 40], [470, 75], [410, 75]]],
     }]
+    second_raw_polygons = [
+        split_changes[0]["source_polygon"],
+        [[100, 40], [380, 40], [380, 75], [100, 75]],
+    ]
 
     def send_images(images, *, diagnostics_sink):
         frame_ids = [image[0] for image in images]
         diagnostics_sink["sent_frame_ids"] = frame_ids
         diagnostics_sink["per_frame_detection"] = {
-            frame_ids[0]: {"second_detection_completed": True, "second_split_changes": split_changes},
-            frame_ids[1]: {"second_detection_completed": True},
+            frame_ids[0]: {
+                "second_detection_completed": True,
+                "second_raw_polygons": second_raw_polygons,
+                "second_split_changes": split_changes,
+            },
+            frame_ids[1]: {"second_detection_completed": True, "second_raw_polygons": []},
         }
         return ocr_process.recognize_prepared_images.return_value
 
@@ -345,6 +353,8 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path, 
         report = json.loads((cycle_folder / "report.json").read_text(encoding="utf-8"))
         data_js = _parse_js_assignment(cycle_folder / "data.js", "__CYCLE_DEBUG_DATA__")
         assert data_js == report
+        assert report["frames"][2]["ocr"]["detection"]["second_raw_polygons"] == second_raw_polygons
+        assert report["frames"][4]["ocr"]["detection"]["second_raw_polygons"] == []
         assert report["frames"][2]["ocr"]["detection"]["second_split_changes"] == split_changes
         assert "second_split_changes" not in report["frames"][4]["ocr"]["detection"]
 
@@ -1248,6 +1258,7 @@ async def test_cycle_debug_report_preserves_orientation_unknown_detection_and_fr
         assert frame_1["enhanced_image_path"] == "frames_enhanced/001.jpg"
         assert len(frame_1["ocr"]["detection"]["first_polygons"]) == 1
         assert len(frame_1["ocr"]["detection"]["filtered_initial_groups"]) == 1
+        assert "second_raw_polygons" not in frame_1["ocr"]["detection"]
         assert frame_1["ocr"]["orientation"]["reason"] == "较宽组不足较窄组的 1.5 倍"
     finally:
         worker.close()
