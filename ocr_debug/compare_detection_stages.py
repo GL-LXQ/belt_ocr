@@ -28,9 +28,9 @@ def save_stage_images(image, first_boxes, second_boxes, merged_boxes, source_ind
     Args:
         image: 实际第二次 DET 输入图片。
         first_boxes: 已映射到当前输入的第一次 DET 框。
-        second_boxes: 第二次 DET 合并前的原框。
-        merged_boxes: 实际送入裁剪的最终框。
-        source_indices: 最终框对应的第二次 DET 原框索引。
+        second_boxes: 左右合并步骤的输入框。
+        merged_boxes: 左右合并的输出框。
+        source_indices: 每个合并输出框对应的输入框索引。
         directory: 当前裁剪组的输出目录。
 
     Returns:
@@ -53,8 +53,8 @@ def save_stage_images(image, first_boxes, second_boxes, merged_boxes, source_ind
     panels = []
     stages = (
         ("第一次 DET", "当前区域的原始框", first_boxes, "first_det.png"),
-        ("第二次 DET", "合并前的原始框", second_boxes, "second_det.png"),
-        ("碎框合并后", "实际送入 REC 的最终框", merged_boxes, "merged.png"),
+        ("左右合并前", "本次左右合并的输入框", second_boxes, "second_det.png"),
+        ("碎框合并后", "将进入高宽比过滤与裁剪", merged_boxes, "merged.png"),
     )
     for stage_index, (title, description, boxes, filename) in enumerate(stages):
         panel = Image.new("RGB", (panel_width, view.height + HEADER_HEIGHT), "#10151e")
@@ -83,7 +83,7 @@ def save_stage_images(image, first_boxes, second_boxes, merged_boxes, source_ind
         comparison.paste(panel, (index * (panel_width + PANEL_GAP), 0))
     drawing = ImageDraw.Draw(comparison)
     merge_count = sum(len(indices) == 2 for indices in source_indices)
-    caption = f"红框：普通检测框    绿框：新合并框    第二次 DET {len(second_boxes)} → {len(merged_boxes)} 框"
+    caption = f"红框为普通框    绿框为新合并框    左右合并 {len(second_boxes)} → {len(merged_boxes)} 框"
     drawing.text((14, panels[0].height + 10), f"{caption}    合并 {merge_count} 对", font=label_font, fill="#ced8e5")
     comparison.save(directory / "compare.png")
     debug.write_image(directory / "input.png", image)

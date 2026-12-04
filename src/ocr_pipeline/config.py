@@ -3,9 +3,36 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 from src.yaml_document import load_yaml_document
+
+
+class SecondDetectionBoxSplitConfig(BaseModel):
+    """配置第二次 DET 的上下粘连框拆分。"""
+
+    model_config = ConfigDict(strict=True, allow_inf_nan=False, extra="forbid", frozen=True)
+
+    enabled: bool = True
+    min_split_box_height: int = Field(default=24, ge=0)
+    max_skew_angle: float = Field(default=6.0, ge=0, lt=45)
+    valley_ratio: float = Field(default=0.25, ge=0, le=1)
+    min_gap_height: int = Field(default=3, ge=0)
+    min_line_height: int = Field(default=12, gt=0)
+    min_height_ratio: float = Field(default=0.68, ge=0, le=1)
+
+    # 宽框常规搜角，窄框仅在水平拆分失败后补搜。
+    deskew_min_width: int = Field(default=45, gt=0)
+    narrow_deskew_min_width: int = Field(default=20, gt=0)
+    # 搜角取四位小数，搜索跨度小于 90 度。
+    coarse_angle_step: float = Field(default=2.0, ge=0.0001, le=90)
+    fine_angle_step: float = Field(default=0.5, ge=0.0001, le=90)
+
+    # 灰度百分位用于截断反光，亮度差以 8 位灰度值为单位。
+    glare_clip_percentile: float = Field(default=95.0, ge=0, le=100)
+    min_contrast: float = Field(default=15.0, ge=0, le=255)
+    min_band_height: int = Field(default=6, gt=0)
+    pad_px: int = Field(default=3, ge=0)
 
 
 class SecondDetectionBoxMergeConfig(BaseModel):
@@ -37,7 +64,8 @@ class OCRConfig(BaseModel):
     det_initial_group_min_height_px: int = Field(default=30, ge=0)
     det_crop_group_gap_px: int = Field(default=300, ge=0)
     det_crop_margin_px: int = Field(default=40, ge=0)
-    # 第二次 DET 只合并互为唯一候选的两个碎框。
+    # 第二次 DET 先拆上下粘连，再合并互为唯一候选的左右碎框。
+    second_det_box_split: SecondDetectionBoxSplitConfig = Field(default_factory=SecondDetectionBoxSplitConfig)
     second_det_box_merge: SecondDetectionBoxMergeConfig = Field(default_factory=SecondDetectionBoxMergeConfig)
     second_det_max_height_width_ratio: float = Field(default=1.5, gt=0, strict=True, allow_inf_nan=False)
     text_det_limit_side_len: Optional[int] = 2560

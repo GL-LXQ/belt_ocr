@@ -1245,6 +1245,8 @@ def save_two_stage_diagnostics(
             polygons = event["polygons_by_image"][position]
             record["boxes"] = [polygon.tolist() for polygon in polygons]
             record["box_count"] = len(polygons)
+            if event["pass_name"] == "second":
+                record["second_det_raw_box_count"] = len(polygons)
             logger.debug(
                 "图片%03d：%s DET完成，%d框，调用耗时%.3fms（%s）",
                 item["image_index"], prefix, len(polygons),
@@ -1266,7 +1268,7 @@ def save_two_stage_diagnostics(
                 )
         return
 
-    # 保存第二次 DET 合并前后框及原框对应关系。
+    # 合并来源索引对应拆分后的输入框，原始二检框数由模型结果记录。
     if event["stage"] == "second_detection_box_merge":
         image_index = event["image_index"]
         directory = output_directory / items[image_index]["result_directory"]
@@ -1275,11 +1277,11 @@ def save_two_stage_diagnostics(
         record["raw_boxes"] = [polygon.tolist() for polygon in event["raw_polygons"]]
         record["boxes"] = [polygon.tolist() for polygon in event["polygons"]]
         record["source_box_indices"] = event["source_box_indices"]
-        record["second_det_raw_box_count"] = len(event["raw_polygons"])
+        record["second_det_split_box_count"] = len(event["raw_polygons"])
         record["second_det_merged_box_count"] = len(event["polygons"])
         record["box_count"] = len(event["polygons"])
 
-        # 分别绘制原始框和实际送入裁剪的框。
+        # 分别绘制左右合并前后的框。
         raw_image_path = str(Path(record["detection_image"]).with_name("raw_det_result.png"))
         record["raw_detection_image"] = raw_image_path.replace("\\", "/")
         for polygons, image_path in (
@@ -1501,6 +1503,10 @@ def execute_debug_cycle(
                     event["reason"],
                 )
             logger.debug("完整判向依据：%s", report)
+            return
+
+        # 批次记录只接收已经订阅的检测与识别阶段。
+        if event["stage"] not in {"detection", "recognition"}:
             return
 
         # 显示首次 REC 批次记录前，汇总实际检测调用。

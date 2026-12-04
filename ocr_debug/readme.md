@@ -44,15 +44,15 @@ uv run python ocr_debug/debug_ocr_image.py
 | `second_det_crop_bounds.png` | 完整增强图上的实际裁剪边界，包含左右边距。 |
 | `second_det_groups/group_XX/input.png` | 实际第二次 DET 输入：沿用左右裁剪，完成周期方向校正、上下各200px背景处理及高度补齐。 |
 | `second_det_groups/group_XX/resized_input.png` | 该组经 PaddleX 缩放后、归一化前的图片。 |
-| `second_det_groups/group_XX/raw_det_result.png` | 第二次 DET 合并前的原始框。 |
-| `second_det_groups/group_XX/det_result.png` | 合并后实际送入裁剪的最终框。 |
+| `second_det_groups/group_XX/raw_det_result.png` | 左右合并的实际输入框，启用上下拆分时为拆分后的框。 |
+| `second_det_groups/group_XX/det_result.png` | 左右合并输出的框，随后执行高宽比过滤和裁剪。 |
 | `second_det_mapped_result.png` | 各组的第二次检测框还原坐标后，汇总绘制在完整增强图上的结果。 |
 | `second_det_mapped_boxes.json` | 第二次检测的原始框、还原框、最终有效框及来源组索引。 |
 | `second_det_crops/crop_XX.png` | 已矫正方向的文字行裁剪图，直接送入 REC，不再旋转。 |
 
 `group_XX` 编号表示最终裁剪组，`crop_XX` 编号表示本图的最终文字框，两者独立编号。JSON 中的 `crop_index` 从 0 开始，对应文件中的 `group_01`、`group_02` 等。
 
-`result.json` 的 `ocr.two_stage_det` 保存各裁剪组的 `raw_boxes`、最终 `boxes` 和 `source_box_indices`，并在 `second` 中汇总 `second_det_raw_box_count` 与 `second_det_merged_box_count`。原碎框由合并框替代，REC 切图只对应最终框。
+`result.json` 的 `ocr.two_stage_det` 保存各裁剪组的合并输入 `raw_boxes`、合并输出 `boxes` 及合并来源 `source_box_indices`。来源索引对应 `raw_boxes`。`second` 分别汇总二检原框数 `second_det_raw_box_count`、拆后框数 `second_det_split_box_count` 和合并后框数 `second_det_merged_box_count`。REC 切图对应通过过滤的最终框。
 
 需要回归两个完整测试目录及固定验收输入时，运行 `uv run python ocr_debug/verify_second_detection_box_merge.py --output ocr_debug/output/second_det_merge_regression`。输出目录必须尚不存在。该脚本复用正式流程，生成全部合并对的核查图和 `regression.json`。核查状态初始为 `pending`，需逐对检查后记录结果。
 

@@ -1,13 +1,18 @@
-"""验证 ocr_debug/debug_vertical_box_split.py 的上下粘连框拆分与防误拆边界。"""
+"""验证正式竖框拆分算法与离线命令行入口。"""
 
 from __future__ import annotations
+
+import sys
 
 import cv2
 import numpy as np
 import pytest
+from PIL import Image
 
-from ocr_debug.debug_vertical_box_split import (
-    VerticalBoxSplitConfig,
+from ocr_debug import debug_vertical_box_split as split_debug
+from src.ocr_pipeline.config import SecondDetectionBoxSplitConfig as VerticalBoxSplitConfig
+from src.ocr_pipeline.second_detection_box_split import (
+    extract_masked_patch,
     split_vertical_merged_box,
     split_vertical_merged_boxes,
 )
@@ -115,6 +120,19 @@ def test_tilted_two_line_wide_box_splits_even_when_det_box_tilts_opposite():
     assert len(boxes) == 2
     assert 2.0 <= detail.angle_deg <= 5.0
 
+    # 将子框映回摆正后的采样坐标，验证竖向留边和黑缝中点约束。
+    patch, _, transform = extract_masked_patch(tilted_gray, opposite_quad, detail.angle_deg)
+    local_boxes = [cv2.transform(box[None], transform)[0] for box in boxes]
+    first_band, second_band = detail.kept_bands
+    midpoint = detail.row_offset + (first_band[1] + second_band[0]) // 2
+    assert local_boxes[0][:, 1].max() < midpoint
+    assert local_boxes[1][:, 1].min() >= midpoint - 1e-5
+    for box, (start, end) in zip(local_boxes, detail.kept_bands):
+        padded_top = max(0, detail.row_offset + start - 3)
+        padded_bottom = min(patch.shape[0] - 1, detail.row_offset + end - 1 + 3)
+        assert box[:, 1].min() >= padded_top - 1e-5
+        assert box[:, 1].max() <= padded_bottom + 1e-5
+
 
 def test_full_line_plus_cut_half_line_keeps_full_and_drops_half():
     """完整行粘着切皮带留下的半截废字时，应保留完整行并扔掉半截字。"""
@@ -167,3 +185,140 @@ def test_batch_handles_bgr_and_degenerate_boxes_and_bypass(enabled):
     else:
         assert len(boxes) == 2
         assert sources == [0, 1]
+
+
+def test_disabled_split_bypasses_image_and_reports_sources():
+    """禁用时透传原框，诊断来源仍和输入一一对应。"""
+    image = np.zeros((60, 40, 2), dtype=np.uint8)
+    polygons = [_create_rect(0, 0, 38, 58)]
+    settings = VerticalBoxSplitConfig(enabled=False)
+
+    boxes, sources, (detail,) = split_vertical_merged_boxes(image, polygons, settings)
+    assert boxes is polygons
+    assert sources == [0]
+    assert detail.status == "bypass"
+
+    boxes, sources, details = split_vertical_merged_boxes(image, polygons, settings, collect_details=False)
+    assert boxes is polygons
+    assert sources == [0]
+    assert details == []
+
+
+def test_thin_horizontal_scratch_merges_back_instead_of_chopping_line():
+    """2 px 细划痕/去横线黑道不应把单行字削头，也不应把粘连框里被划中的整行拆废。"""
+    # 单行大字（高 22 px）在偏上位置被划开 2 px 黑道，应合回同一行、原样保留。
+    single_gray = np.zeros((60, 200), dtype=np.uint8)
+    _draw_text_band(single_gray, 20, 180, 14, 36, 160)
+    single_gray[21:23, 20:180] = 0
+    single_box = _create_rect(18, 10, 182, 40)
+
+    boxes, detail = split_vertical_merged_box(single_gray, single_box, VerticalBoxSplitConfig())
+    assert detail.status == "single_band"
+    assert len(boxes) == 1
+    np.testing.assert_array_equal(boxes[0], single_box)
+
+    # 两行粘连里第 1 行正中被划开 2 px 黑道，第 1 行应先合回完整行再与第 2 行正常拆开。
+    merged_gray = np.zeros((100, 200), dtype=np.uint8)
+    _draw_text_band(merged_gray, 20, 180, 12, 34, 160)
+    merged_gray[22:24, 20:180] = 0
+    _draw_text_band(merged_gray, 20, 180, 44, 66, 160)
+    merged_box = _create_rect(18, 8, 182, 70)
+
+    boxes, detail = split_vertical_merged_box(merged_gray, merged_box, VerticalBoxSplitConfig())
+    assert detail.status == "split"
+    assert len(boxes) == 2
+    assert boxes[0][:, 1].min() <= 14
+    assert boxes[0][:, 1].max() >= 32
+
+
+def test_unsplit_dim_row_inside_merged_segment_is_not_silently_dropped():
+    """三行中后两行因灰缝未切开而合并时，量边界应从段头尾向内收缩，绝不裁丢暗行。"""
+    gray = np.zeros((110, 120), dtype=np.uint8)
+    _draw_text_band(gray, 20, 100, 16, 32, 160)
+    _draw_text_band(gray, 20, 100, 38, 54, 150)
+    # 第 2、3 行间留灰底使谷深比例 > 0.25 触发峰合并，同时框上下保留纯黑区拉低 bg。
+    gray[54:60, 20:100] = 28
+    _draw_text_band(gray, 20, 100, 60, 76, 85)
+
+    box = _create_rect(18, 4, 102, 92)
+    boxes, detail = split_vertical_merged_box(gray, box, VerticalBoxSplitConfig())
+    assert detail.status == "split"
+    assert len(boxes) == 2
+    # 合并后的第 2 个子框必须包住最底部的第 3 行暗字，而不是在灰缝处截断丢行。
+    assert boxes[1][:, 1].min() <= 40
+    assert boxes[1][:, 1].max() >= 74
+
+
+def test_two_band_split_with_double_height_outlier_preserves_normal_single_row():
+    """仅切出 2 段（倍高粘连段 + 正常单行）时应保住正常单行，同时不误保较胖半截字。"""
+    # 36 px 未拆开两行 + 16 px 正常单行：高比 > 1.8，应保住两段。
+    gray = np.zeros((100, 100), dtype=np.uint8)
+    _draw_text_band(gray, 20, 80, 10, 46, 150)
+    _draw_text_band(gray, 20, 80, 52, 68, 150)
+    box = _create_rect(18, 8, 82, 72)
+
+    boxes, detail = split_vertical_merged_box(gray, box, VerticalBoxSplitConfig())
+    assert detail.status == "split"
+    assert len(boxes) == 2
+
+    # 22 px 完整大字 + 13 px 偏胖半截字（22 / 13 < 1.8）：仍应扔掉半截字。
+    half_gray = np.zeros((80, 120), dtype=np.uint8)
+    _draw_text_band(half_gray, 20, 100, 10, 23, 150)
+    _draw_text_band(half_gray, 20, 100, 30, 52, 150)
+    half_box = _create_rect(18, 8, 102, 56)
+
+    half_boxes, half_detail = split_vertical_merged_box(half_gray, half_box, VerticalBoxSplitConfig())
+    assert half_detail.status == "trimmed"
+    assert len(half_boxes) == 1
+
+
+def test_narrow_tilted_box_falls_back_to_skew_search_when_zero_deg_fails():
+    """宽 < 45 px 的窄框在 0° 被倾斜糊死黑缝时，应触发窄框补搜角成功拆开。"""
+    base = np.zeros((100, 100), dtype=np.uint8)
+    _draw_text_band(base, 31, 69, 28, 44, 155, char_width=10, char_gap=4)
+    _draw_text_band(base, 31, 69, 48, 64, 155, char_width=10, char_gap=4)
+
+    rot = cv2.getRotationMatrix2D((50.0, 46.0), -5.5, 1.0)
+    tilted = cv2.warpAffine(base, rot, (100, 100), flags=cv2.INTER_LINEAR)
+    narrow_box = _create_rect(29, 22, 71, 70)
+
+    # 先确认 0° 不搜角时因倾角收窄缝宽而无法拆开。
+    zero_only_boxes, zero_only_detail = split_vertical_merged_box(
+        tilted,
+        narrow_box,
+        VerticalBoxSplitConfig(max_skew_angle=0.0),
+    )
+    assert zero_only_detail.status == "single_band"
+    assert len(zero_only_boxes) == 1
+
+    # 默认配置下宽 42 px（< 45 且 ≥ 20）应自动触发窄框补搜角并拆成 2 行。
+    boxes, detail = split_vertical_merged_box(tilted, narrow_box, VerticalBoxSplitConfig())
+    assert detail.status == "split"
+    assert len(boxes) == 2
+    assert 3.0 <= detail.angle_deg <= 6.0
+
+
+@pytest.mark.parametrize(("height", "expected_boxes"), [(80, 2), (20, 1)])
+def test_box_image_cli_saves_profile(monkeypatch, tmp_path, capsys, height, expected_boxes):
+    """裁剪图直接出亮度曲线，框太矮时也保留诊断图。"""
+    gray = np.zeros((height, 60), dtype=np.uint8)
+    _draw_text_band(gray, 10, 50, 4, 20, 150)
+    if expected_boxes == 2:
+        _draw_text_band(gray, 10, 50, 36, 54, 160)
+    image_path = tmp_path / "文字框.png"
+    Image.fromarray(gray).save(image_path)
+    output_directory = tmp_path / "曲线图"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["debug_vertical_box_split.py", "--box-image", str(image_path), "--output", str(output_directory)],
+    )
+
+    assert split_debug.main() == 0
+    profile_path = output_directory / "文字框_split_profile.png"
+    console = capsys.readouterr().out
+    assert f"原框 1 → 拆后 {expected_boxes}" in console
+    assert str(profile_path) in console
+    with Image.open(profile_path) as profile:
+        pixels = np.asarray(profile)
+    assert np.any(np.all(pixels == (90, 200, 255), axis=2))

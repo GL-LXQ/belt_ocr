@@ -499,3 +499,103 @@ def test_second_pass_ratio_filter_marks_merged_box_that_remains_tall(create_back
     # 超限框没有正式 REC 行号，也未调用 REC 模型。
     assert results == [[]]
     recognition.predict.assert_not_called()
+
+
+@pytest.mark.parametrize("direction", [0, 180])
+@pytest.mark.parametrize("split_enabled", [False, True])
+@pytest.mark.parametrize("merge_enabled", [False, True])
+def test_second_pass_splits_rows_before_merge_and_ratio_filter(create_backend, direction, split_enabled, merge_enabled):
+    backend, detection, recognition, _ = create_backend(
+        second_det_box_split={"enabled": split_enabled},
+        second_det_box_merge={"enabled": merge_enabled},
+        second_det_max_height_width_ratio=1.2,
+    )
+    first_polygons = create_direction_polygons(direction)
+    glued = create_polygon(30, 64, 201, 248)
+    right_boxes = [create_polygon(68, 107, 203, 221), create_polygon(68, 107, 229, 247)]
+    raw_polygons = [glued, *right_boxes]
+    detection.predict.side_effect = [[{"dt_polys": first_polygons}], [{"dt_polys": raw_polygons}]]
+
+    # 在原图上填入两行亮字，左右各一段，令二检图中内容始终正向。
+    image = np.zeros((80, 600, 3), dtype=np.uint8)
+    crop = backend._plan_detection_crops(first_polygons, image.shape[1])["crops"][0]
+    _, inverse, _ = prepare_second_detection_image(image, first_polygons, crop["crop_x1"], crop["crop_x2"], direction)
+    for x_start, x_end, y_start, y_end, intensity in (
+        (32, 62, 205, 219, 160),
+        (32, 62, 231, 245, 120),
+        (70, 105, 205, 219, 210),
+        (70, 105, 231, 245, 90),
+    ):
+        band = create_polygon(x_start, x_end, y_start, y_end)
+        original_band = cv2.transform(band[None], inverse)[0].astype(np.int32)
+        cv2.fillConvexPoly(image, original_band, (intensity,) * 3)
+
+    events = []
+    results = backend.predict_cycle([image], diagnostic_callback=events.append)
+    split_event = next(event for event in events if event["stage"] == "second_detection_box_split")
+    merge_event = next(event for event in events if event["stage"] == "second_detection_box_merge")
+    final_event = next(event for event in events if event["stage"] == "detection_final")
+    assert events.index(split_event) < events.index(merge_event) < events.index(final_event)
+
+    # 拆分前左框同时命中两侧独立行，拆分后才有唯一同行搭档。
+    left_boxes = [create_polygon(30, 64, 202, 222), create_polygon(30, 64, 228, 248)]
+    split_polygons = [*left_boxes, *right_boxes] if split_enabled else raw_polygons
+    np.testing.assert_array_equal(split_event["raw_polygons"], raw_polygons)
+    np.testing.assert_array_equal(split_event["polygons"], split_polygons)
+    assert split_event["source_box_indices"] == ([0, 0, 1, 2] if split_enabled else [0, 1, 2])
+    assert split_event["split_box_count"] == int(split_enabled)
+    assert split_event["trimmed_box_count"] == 0
+    np.testing.assert_array_equal(merge_event["raw_polygons"], split_polygons)
+    if split_enabled and merge_enabled:
+        merge_sources = [[0, 2], [1, 3]]
+        merged_polygons = [create_polygon(30, 107, 202, 222), create_polygon(30, 107, 228, 248)]
+        output_indices = [0, 1]
+    else:
+        merge_sources = [[index] for index in range(len(split_polygons))]
+        merged_polygons = split_polygons
+        output_indices = [0, 2, 1, 3] if split_enabled else [1, 2]
+    assert merge_event["source_box_indices"] == merge_sources
+    np.testing.assert_array_equal(merge_event["polygons"], merged_polygons)
+
+    # 粘连框仅在拆分关闭时比例超限，送入 REC 的切图保持正向。
+    summary = final_event["summary"]
+    assert summary["second_det_raw_box_count"] == len(raw_polygons)
+    assert summary["second_det_split_box_count"] == len(split_polygons)
+    assert summary["second_det_merged_box_count"] == len(merged_polygons)
+    assert summary["box_count"] == len(output_indices)
+    skipped = {"crop_index": 0, "polygon": glued.tolist(), "ratio": 47 / 34}
+    assert summary["skipped_boxes"] == ([] if split_enabled else [skipped])
+    if direction == 180:
+        output_indices.reverse()
+    rec_inputs = recognition.predict.call_args.kwargs["input"]
+    assert len(rec_inputs) == len(results[0]) == len(output_indices)
+    assert [box["box_index"] for box in summary["final_boxes"]] == output_indices
+    crop_input = detection.predict.call_args_list[1].kwargs["input"][0]
+    for record, line, rec_input, index in zip(summary["final_boxes"], results[0], rec_inputs, output_indices):
+        polygon = merged_polygons[index]
+        np.testing.assert_array_equal(rec_input, backend._crop_polygon(crop_input, polygon))
+        restored = cv2.transform(polygon[None], inverse)[0]
+        if direction == 180:
+            restored = restored[[2, 3, 0, 1]]
+        np.testing.assert_array_equal(record["polygon"], restored)
+        assert line.bbox == [*restored.min(axis=0), *restored.max(axis=0)]
+        assert record["source_box_indices"] == merge_sources[index]
+
+    # 现有周期诊断按合并的实际输入索引还原碎片，比例跳过框仍用二检逆变换。
+    diagnostics = build_worker_cycle_diagnostics(["frame-1"], [(image, {})], events)
+    frame = diagnostics["per_frame_detection"]["frame-1"]
+    assert len(frame["second_boxes"]) == summary["box_count"]
+    expected_merge_sources = [
+        cv2.transform(split_polygons[index][None], inverse)[0].tolist()
+        for members in merge_sources
+        if len(members) > 1
+        for index in members
+    ]
+    np.testing.assert_array_equal(frame["second_merge_sources"], expected_merge_sources)
+    if split_enabled:
+        assert frame["second_skipped_boxes"] == []
+    else:
+        assert frame["second_skipped_boxes"] == [{
+            "polygon": cv2.transform(glued[None], inverse)[0].tolist(),
+            "ratio": round(47 / 34, 2),
+        }]

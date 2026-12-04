@@ -416,16 +416,19 @@ def build_detection_final_diagnostic_event(
     final_boxes: list[dict],
     skipped_boxes: list[dict] | None,
     candidates: list[dict],
+    *,
+    split_box_count: int,
 ) -> dict:
     """整理单张图片第二次检测完成后的诊断事件字典。
 
     Args:
         image_index: 周期内的图片顺序索引。
-        raw_box_count: 第二次检测合并前的原始框数量。
+        raw_box_count: 第二次检测返回的原始框数量。
         merged_box_count: 第二次检测合并后的框数量。
         final_boxes: 通过裁剪校验的最终文字框摘要列表。
         skipped_boxes: 因高宽比超限跳过的二检框列表。
         candidates: 第二次检测的候选框列表。
+        split_box_count: 拆分后交给左右合并的框数量。
 
     Returns:
         stage 为 detection_final 的可序列化事件字典。
@@ -437,6 +440,7 @@ def build_detection_final_diagnostic_event(
             "status": "success",
             "raw_box_count": raw_box_count,
             "second_det_raw_box_count": raw_box_count,
+            "second_det_split_box_count": split_box_count,
             "second_det_merged_box_count": merged_box_count,
             "box_count": len(final_boxes),
             "skipped_boxes": skipped_boxes,

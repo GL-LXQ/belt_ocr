@@ -145,6 +145,33 @@ def test_debug_saves_raw_and_merged_boxes_and_actual_rec_image(debug_cycle):
     np.testing.assert_array_equal(saved, recognized[0])
 
 
+def test_debug_keeps_split_boxes_aligned_with_merge_sources(debug_cycle):
+    image = np.zeros((100, 240, 3), dtype=np.uint8)
+    image[7:22, 32:63] = 160
+    image[33:48, 32:63] = 120
+    image[7:22, 70:106] = 210
+    image[33:48, 70:106] = 90
+    debug.write_image(debug_cycle.input_directory / "001.bmp", image)
+
+    first_polygons = [create_polygon(10, 80), create_polygon(120, 150), create_polygon(180, 210)]
+    right_boxes = [create_polygon(68, 107, 203, 221), create_polygon(68, 107, 229, 247)]
+    second_polygons = [create_polygon(30, 64, 201, 248), *right_boxes]
+    debug_cycle.engine.backend._detection.predict = Mock(
+        side_effect=[[{"dt_polys": first_polygons}], [{"dt_polys": second_polygons}]]
+    )
+    debug.run_debug(debug_cycle.input_directory, debug_cycle.output_directory, engine=debug_cycle.engine)
+    information = read_result(debug_cycle.output_directory, 1)["ocr"]["two_stage_det"]
+    crop = information["crops"][0]
+
+    # 离线调试按阶段保留数量，合并配对索引只引用拆分后的直接输入。
+    left_boxes = [create_polygon(30, 64, 202, 222), create_polygon(30, 64, 228, 248)]
+    assert crop["second_det_raw_box_count"] == information["second"]["second_det_raw_box_count"] == 3
+    assert crop["second_det_split_box_count"] == information["second"]["second_det_split_box_count"] == 4
+    assert crop["second_det_merged_box_count"] == information["second"]["second_det_merged_box_count"] == 2
+    assert crop["raw_boxes"] == [polygon.tolist() for polygon in [*left_boxes, *right_boxes]]
+    assert crop["source_box_indices"] == [[0, 2], [1, 3]]
+
+
 @pytest.mark.parametrize("direction", [0, 180])
 def test_debug_saves_corrected_crops_and_original_coordinate_results(debug_cycle, direction):
     write_inputs(debug_cycle.input_directory, 3)

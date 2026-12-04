@@ -19,6 +19,7 @@ from src.debug.cycle_debug_collectors import (
 from ..config import OCRConfig
 from ..group_orientation import determine_group_orientation
 from ..second_detection_box_merge import is_valid_detection_box, merge_second_detection_boxes
+from ..second_detection_box_split import split_vertical_merged_boxes
 from ..second_detection_image import prepare_second_detection_image
 from ..types import OCRLine, TextOrientationUnknownError
 
@@ -115,6 +116,7 @@ class PaddleOCRBackend:
             configuration.det_initial_group_min_height_px
         )
 
+        self._second_det_box_split = configuration.second_det_box_split
         self._second_det_box_merge = configuration.second_det_box_merge
         self._second_det_max_height_width_ratio = configuration.second_det_max_height_width_ratio
 
@@ -545,6 +547,7 @@ class PaddleOCRBackend:
             # 逐组准备第二次 DET 输入。
             candidates = []
             raw_box_count = 0
+            split_box_count = 0
             merged_box_count = 0
             skipped_boxes = [] if diagnostic_callback is not None else None
             for crop in plan["crops"]:
@@ -557,7 +560,7 @@ class PaddleOCRBackend:
                 )
 
                 # 在方向校正、上下背景调整后的图片中重新检测。
-                crop_polygons = self._detect_polygons(
+                raw_polygons = self._detect_polygons(
                     [detection_image],
                     diagnostic_callback=diagnostic_callback,
                     timing=timing,
@@ -571,11 +574,28 @@ class PaddleOCRBackend:
                     },
                 )[0]
 
-                # 只在当前第二次 DET 输入内合并左右碎框。
-                raw_polygons = crop_polygons
+                # 在局部二检图上先拆上下粘连框，给同行碎片各自匹配的机会。
                 raw_box_count += len(raw_polygons)
+                split_polygons, split_sources, split_details = split_vertical_merged_boxes(
+                    detection_image, raw_polygons, self._second_det_box_split,
+                    collect_details=diagnostic_callback is not None,
+                )
+                split_box_count += len(split_polygons)
+                if diagnostic_callback is not None:
+                    diagnostic_callback({
+                        "stage": "second_detection_box_split",
+                        "image_index": cycle_image_index,
+                        "crop_index": crop["crop_index"],
+                        "raw_polygons": raw_polygons,
+                        "polygons": split_polygons,
+                        "source_box_indices": split_sources,
+                        "split_box_count": sum(detail.status == "split" for detail in split_details),
+                        "trimmed_box_count": sum(detail.status == "trimmed" for detail in split_details),
+                    })
+
+                # 合并来源索引对应拆分后的框列表。
                 source_indices = []
-                crop_polygons = merge_second_detection_boxes(raw_polygons, self._second_det_box_merge, source_indices)
+                crop_polygons = merge_second_detection_boxes(split_polygons, self._second_det_box_merge, source_indices)
                 merged_box_count += len(crop_polygons)
 
                 # 交付合并前后坐标及原框来源。
@@ -584,7 +604,7 @@ class PaddleOCRBackend:
                         "stage": "second_detection_box_merge",
                         "image_index": cycle_image_index,
                         "crop_index": crop["crop_index"],
-                        "raw_polygons": raw_polygons,
+                        "raw_polygons": split_polygons,
                         "polygons": crop_polygons,
                         "source_box_indices": source_indices,
                     })
@@ -665,6 +685,7 @@ class PaddleOCRBackend:
                         final_boxes,
                         skipped_boxes,
                         candidates,
+                        split_box_count=split_box_count,
                     )
                 )
         return regions
