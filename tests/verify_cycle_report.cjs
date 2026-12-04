@@ -42,6 +42,7 @@ function renderReport(data, check) {
       element.click();
     };
     const tab = (name) => click(`#tab-${name}`);
+    const press = (key) => window.document.body.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true }));
     const assertFrame = (frame, layer, filter = 'all') => {
       assert.equal(find('#tab-frame').getAttribute('aria-selected'), 'true');
       assert.equal(find('#frame-panel').hidden, false);
@@ -54,7 +55,7 @@ function renderReport(data, check) {
     assert.equal(find('#tab-overview').getAttribute('aria-selected'), 'true');
     assert.equal(find('#overview-panel').hidden, false);
     assert.equal(find('#workspace').hidden, true);
-    check({ find, all, click, tab, assertFrame });
+    check({ find, all, click, tab, press, assertFrame });
     assert.deepEqual(errors, []);
   } finally {
     window.close();
@@ -182,12 +183,16 @@ for (const [detection, expected] of [
   [{ second_boxes: [], second_merge_sources: fragments }, '二检 0 框 · 有碎框合并'],
 ]) {
   renderReport({ frames: [{ ...ocrFrame, ocr: { lines: [], detection } }] }, ({ find, click, assertFrame }) => {
-    const link = '#overview-qualified-frames button[data-layer="det2"]';
-    assert.equal(find(link).textContent, expected);
+    const cell = '#overview-qualified-frames tbody td:nth-child(6)';
+    const link = `${cell} button[data-layer="det2"]`;
+    const mergeLabel = expected.replace(/^二检/, '二检合框');
+    assert.equal(find(link).textContent, mergeLabel);
+    assert.equal(find(`${cell} button[data-layer="det2-split"]`), null);
     click(link);
     assertFrame(1, 'det2');
     assert.equal(find('#layer-det1').textContent, '一检');
-    assert.equal(find('#layer-det2').textContent, expected);
+    assert.equal(find('#layer-det2').textContent, mergeLabel);
+    assert.equal(find('#layer-det2-split:disabled').textContent, '二检拆框');
     assert.ok(find('#readout-card .ocr-strip-summary').textContent.includes(expected));
   });
 }
@@ -195,6 +200,111 @@ for (const [detection, expected] of [
 const winner = { normalized_text: '1234567A', confidence: 0.99, bbox: [10, 10, 40, 35], status: 'evidence' };
 const runner = { normalized_text: '7654321A', confidence: 0.98, bbox: [10, 10, 40, 35], status: 'adopted' };
 const displacement = { shift_x: 117, response: 0.8, baseline_frame_index: 2, decision: 'keep_shifted' };
+
+const splitChange = {
+  kind: 'split',
+  source_polygon: [[10, 10], [40, 10], [40, 60], [10, 60]],
+  output_polygons: [polygon, [[10, 42], [40, 42], [40, 60], [10, 60]]],
+};
+const trimChange = {
+  kind: 'trimmed',
+  source_polygon: [[100, 5], [130, 5], [130, 35], [100, 35]],
+  output_polygons: [[[100, 12], [130, 12], [130, 35], [100, 35]]],
+};
+const ratioSkipped = { polygon: [[145, 10], [155, 10], [155, 40], [145, 40]], ratio: 3 };
+const ordinaryDetection = { second_detection_completed: true, second_boxes: [{ polygon, merged: false }] };
+
+renderReport({
+  frames: [
+    {
+      ...ocrFrame,
+      enhanced_image_path: 'frames_enhanced/001.jpg',
+      ocr: {
+        lines: [winner],
+        detection: { ...detection, second_split_changes: [splitChange, trimChange], second_skipped_boxes: [ratioSkipped] },
+      },
+    },
+    { ...ocrFrame, ocr: { lines: [], detection: { ...ordinaryDetection, second_split_changes: [] } } },
+    { ...ocrFrame, ocr: { lines: [], detection: { ...ordinaryDetection, second_split_changes: [trimChange] } } },
+    {
+      ...ocrFrame, ocr: {
+        lines: [], detection: { second_detection_completed: true, second_boxes: [], second_split_changes: [] },
+      },
+    },
+    { ...ocrFrame, ocr: { lines: [], detection: ordinaryDetection } },
+    ocrFrame,
+  ],
+}, ({ find, all, click, tab, press, assertFrame }) => {
+  const stageCell = (frame) => `#overview-qualified-frames tr[data-frame-index="${frame}"] td:nth-child(6)`;
+  const splitLink = (frame) => `${stageCell(frame)} button[data-layer="det2-split"]`;
+  const mergeLink = (frame) => `${stageCell(frame)} button[data-layer="det2"]`;
+  assert.equal(find(splitLink(1)).textContent, '拆框 1 · 削边 1');
+  assert.equal(find(mergeLink(1)).textContent, '二检合框 2 框 · 其中 1 个合并框');
+  assert.equal(find(splitLink(3)).textContent, '削边 1');
+  for (const frame of [2, 4, 5, 6]) assert.equal(find(splitLink(frame)), null);
+  assert.equal(find(mergeLink(2)).textContent, '二检合框 1 框 · 未合并');
+  assert.equal(find(mergeLink(4)).textContent, '二检合框 0 框 · 未合并');
+  assert.ok(find(mergeLink(5)));
+  assert.equal(find(mergeLink(6)), null);
+
+  click(splitLink(1));
+  assertFrame(1, 'det2-split');
+  assert.equal(all('#current-overlay .svg-det2-split-source').length, 2);
+  assert.equal(all('#current-overlay .svg-det2-split').length, 2);
+  assert.equal(all('#current-overlay .svg-det2-trimmed').length, 1);
+  assert.equal(find('#current-overlay .svg-det2-split-source').getAttribute('points'), '10,10 40,10 40,60 10,60');
+  assert.equal(find('#current-overlay .svg-det2-merged'), null);
+  assert.equal(find('#current-overlay .svg-det2-skipped'), null);
+  assert.match(find('#darkroom-legend').textContent, /拆前原框 \(2\).*拆后子框 \(2\).*削边框 \(1\)/);
+  assert.doesNotMatch(find('#darkroom-legend').textContent, /比例跳过/);
+  assert.match(find('#readout-card .ocr-strip-summary').textContent, /拆框 1 · 削边 1.*二检合框 2 框/);
+
+  click('#source-enhanced');
+  assert.equal(find('#current-image').getAttribute('href'), 'frames_enhanced/001.jpg');
+  click('#tool-loupe');
+  click('#tool-rotate');
+  assert.ok(find('#current-viewport.loupe-ready'));
+  assert.ok(find('#current-stage.is-rotated'));
+  assert.ok(find('#current-overlay .svg-det2-split'));
+  click('#source-raw');
+  assertFrame(1, 'det2-split');
+
+  tab('overview');
+  click(mergeLink(1));
+  assertFrame(1, 'det2');
+  assert.equal(all('#current-overlay .svg-det2-source').length, 2);
+  assert.equal(all('#current-overlay .svg-det2-merged').length, 1);
+  assert.equal(all('#current-overlay .svg-det2-skipped').length, 1);
+  assert.equal(find('#current-overlay .svg-det2-split-source'), null);
+  assert.match(find('#darkroom-legend').textContent, /合并前碎片 \(2\).*合并框 \(1\).*比例跳过 \(1\)/);
+  assert.ok(find('#current-viewport.loupe-ready'));
+  assert.ok(find('#current-stage.is-rotated'));
+
+  press('4');
+  assertFrame(1, 'det2-split');
+  press('5');
+  assertFrame(1, 'det2');
+  press('6');
+  assertFrame(1, 'rec');
+  click('#layer-det2-split');
+  click('#step-next-frame');
+  assertFrame(2, 'det2');
+  assert.equal(find('#layer-det2-split:disabled').textContent, '二检拆框 · 无变动');
+  click('#step-next-frame');
+  assertFrame(3, 'det2-split');
+  assert.equal(all('#current-overlay .svg-det2-trimmed').length, 1);
+  assert.equal(find('#current-overlay .svg-det2-split'), null);
+  click('#step-next-frame');
+  assertFrame(4, 'det2');
+  assert.equal(find('#layer-det2-split:disabled').textContent, '二检拆框 · 无变动');
+  click('#step-next-frame');
+  assertFrame(5, 'screen');
+  assert.equal(find('#layer-det2-split:disabled').textContent, '二检拆框');
+  click('#step-next-frame');
+  assertFrame(6, 'screen');
+  assert.ok(find('#layer-det2:disabled'));
+  assert.equal(find('#layer-det2-split:disabled').textContent, '二检拆框');
+});
 
 for (const [qualifiedCount, fallbackCount, warned] of [[1, 1, false], [3, 1, false], [6, 2, true], [7, 2, false]]) {
   const frames = Array.from({ length: qualifiedCount }, (_, index) => ({
@@ -332,10 +442,14 @@ renderReport(fullReport, ({ find, all, click, tab, assertFrame }) => {
 
   const qualified = '#overview-qualified-frames';
   const second = `${qualified} tr[data-frame-index="2"]`;
+  assert.deepEqual(all(`${qualified} thead th`).map((cell) => cell.textContent), [
+    '帧号 / 时间', '位移距离 (px)', '一检文字组', '第一次合并文字组', '方向判定', '二检拆 / 合', '最终结果映射',
+  ]);
   assert.deepEqual(all(`${qualified} tbody tr`).map((row) => row.dataset.frameIndex), ['2', '3', '7', '8']);
   assert.match(find(`${second} td:nth-child(3)`).textContent, /1 组 · 尺寸滤除 1/);
-  assert.match(find(`${second} td:nth-child(4)`).textContent, /1 组 · 10–60 \(50px\).*二检 2 框 · 其中 1 个合并框/);
+  assert.equal(find(`${second} td:nth-child(4)`).textContent, '1 组 · 10–60 (50px)');
   assert.equal(find(`${second} td:nth-child(5)`).textContent, '0° · 代表');
+  assert.equal(find(`${second} td:nth-child(6)`).textContent, '二检合框 2 框 · 其中 1 个合并框');
   assert.equal(find(`${second} .overview-rec-hit`).textContent, '1234567A');
   assert.equal(find(`${second} .overview-rec-other`).textContent, '7654321A');
   assert.equal(find(`${qualified} tr[data-frame-index="8"] td:nth-child(4)`).textContent, '0 组 · 整图兜底');
@@ -374,12 +488,12 @@ renderReport(fullReport, ({ find, all, click, tab, assertFrame }) => {
   tab('frame');
   assertFrame(2, 'rec', 'evidence');
 
-  for (const [column, layer] of [[1, 'screen'], [2, 'screen'], [3, 'det1'], [4, 'det1'], [4, 'det2'], [5, 'det1'], [6, 'rec']]) {
+  for (const [column, layer] of [[1, 'screen'], [2, 'screen'], [3, 'det1'], [4, 'det1'], [5, 'det1'], [6, 'det2'], [7, 'rec']]) {
     tab('overview');
     click(`${second} td:nth-child(${column}) button[data-layer="${layer}"]`);
     assertFrame(2, layer, 'evidence');
     assert.equal(find('#layer-det1').textContent, '一检 1 框');
-    assert.equal(find('#layer-det2').textContent, '二检 2 框 · 其中 1 个合并框');
+    assert.equal(find('#layer-det2').textContent, '二检合框 2 框 · 其中 1 个合并框');
     if (layer === 'det2') {
       assert.equal(all('#current-overlay .svg-det2-source').length, 2);
       assert.equal(all('#current-overlay .svg-det2-merged').length, 1);
@@ -396,10 +510,10 @@ renderReport(fullReport, ({ find, all, click, tab, assertFrame }) => {
   click('#overview-results .jump-pill');
   assertFrame(2, 'rec', 'evidence');
   tab('overview');
-  click(`${qualified} tr[data-frame-index="8"] td:nth-child(6) button`);
+  click(`${qualified} tr[data-frame-index="8"] td:nth-child(7) button`);
   assertFrame(8, 'screen');
   assert.equal(find('#layer-det1').textContent, '一检 0 框');
-  assert.equal(find('#layer-det2:disabled').textContent, '二检');
+  assert.equal(find('#layer-det2:disabled').textContent, '二检合框');
   assert.ok(find('#layer-rec:disabled'));
 });
 
@@ -421,6 +535,7 @@ renderReport({
   assert.ok(find('[data-metric="qualified-quota"] .overview-warn'));
   assert.equal(find('#overview-cold-frames'), null);
   assert.equal(find('.overview-hardware'), null);
+  assert.equal(find('#overview-qualified-frames tbody td').colSpan, 7);
   assert.equal(find('#filter-bar [data-filter="cold_start"]'), null);
   tab('frame');
   assert.equal(find('#frame-empty').hidden, false);

@@ -219,8 +219,19 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path, 
         },
     ])
 
+    split_changes = [{
+        "kind": "trimmed",
+        "source_polygon": [[410, 20], [470, 20], [470, 75], [410, 75]],
+        "output_polygons": [[[410, 40], [470, 40], [470, 75], [410, 75]]],
+    }]
+
     def send_images(images, *, diagnostics_sink):
-        diagnostics_sink["sent_frame_ids"] = [image[0] for image in images]
+        frame_ids = [image[0] for image in images]
+        diagnostics_sink["sent_frame_ids"] = frame_ids
+        diagnostics_sink["per_frame_detection"] = {
+            frame_ids[0]: {"second_detection_completed": True, "second_split_changes": split_changes},
+            frame_ids[1]: {"second_detection_completed": True},
+        }
         return ocr_process.recognize_prepared_images.return_value
 
     ocr_process.recognize_prepared_images.side_effect = send_images
@@ -334,6 +345,8 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path, 
         report = json.loads((cycle_folder / "report.json").read_text(encoding="utf-8"))
         data_js = _parse_js_assignment(cycle_folder / "data.js", "__CYCLE_DEBUG_DATA__")
         assert data_js == report
+        assert report["frames"][2]["ocr"]["detection"]["second_split_changes"] == split_changes
+        assert "second_split_changes" not in report["frames"][4]["ocr"]["detection"]
 
         # 按报告中的路径打开 BMP，核对相机 Mono8 像素。
         for index, (frame, raw_image) in enumerate(zip(report["frames"], raw_images, strict=True), start=1):

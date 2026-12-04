@@ -175,6 +175,29 @@ def build_worker_cycle_diagnostics(
                     frame_record["group_parameters"] = group_parameters
         elif stage == "orientation":
             orientation_event = event
+        elif stage == "second_detection_box_split":
+            image_index = event["image_index"]
+            frame_record = per_frame_detection[cycle_frames[image_index]]
+            split_changes = frame_record.setdefault("second_split_changes", [])
+
+            # 来源索引只在当前裁剪组内有效，单输出框按显式削边来源区分原样透传。
+            polygons_by_source = {}
+            for source_index, polygon in zip(event["source_box_indices"], event["polygons"]):
+                polygons_by_source.setdefault(source_index, []).append(polygon)
+            trimmed_sources = set(event.get("trimmed_source_box_indices", ()))
+            metadata = metadatas[image_index]
+            transform = inverse_transforms.get((image_index, event["crop_index"]))
+            for source_index, output_polygons in polygons_by_source.items():
+                if len(output_polygons) == 1 and source_index not in trimmed_sources:
+                    continue
+                source_polygon = event["raw_polygons"][source_index]
+                split_changes.append({
+                    "kind": "split" if len(output_polygons) > 1 else "trimmed",
+                    "source_polygon": _restore_polygon_to_roi(source_polygon, metadata, transform),
+                    "output_polygons": [
+                        _restore_polygon_to_roi(polygon, metadata, transform) for polygon in output_polygons
+                    ],
+                })
         elif stage == "second_detection_box_merge":
             image_index = event.get("image_index")
             crop_index = event.get("crop_index")

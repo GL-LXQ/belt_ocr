@@ -777,6 +777,11 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
                             "crop_x1": 2,
                             "crop_x2": 32,
                         },
+                        {
+                            "crop_index": 1,
+                            "crop_x1": 12,
+                            "crop_x2": 32,
+                        },
                     ],
                     "full_image_fallback": False,
                     "parameters": {
@@ -832,7 +837,11 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
                 ],
             })
 
-            # 发送第二检逆变换、碎片合并及最终检测与比例跳过框。
+            # 第一组拆出的上框参与合并，下框随后因高宽比被跳过。
+            split_source = [[2, 0], [8, 0], [8, 20], [2, 20]]
+            upper_line = [[2, 0], [8, 0], [8, 8], [2, 8]]
+            tall_line = [[2, 10], [8, 10], [8, 20], [2, 20]]
+            right_fragment = [[10, 0], [18, 0], [18, 8], [10, 8]]
             diagnostic_callback({
                 "stage": "detection_pass",
                 "pass_name": "second",
@@ -846,20 +855,55 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
                         [0.0, 1.0, 4.0],
                     ],
                 },
-                "polygons_by_image": [],
+                "polygons_by_image": [[split_source, right_fragment]],
+            })
+            diagnostic_callback({
+                "stage": "second_detection_box_split",
+                "image_index": 0,
+                "crop_index": 0,
+                "raw_polygons": [split_source, right_fragment],
+                "polygons": [upper_line, tall_line, right_fragment],
+                "source_box_indices": [0, 0, 1],
+                "split_box_count": 1,
+                "trimmed_box_count": 0,
+                "trimmed_source_box_indices": [],
             })
             diagnostic_callback({
                 "stage": "second_detection_box_merge",
                 "image_index": 0,
                 "crop_index": 0,
-                "raw_polygons": [
-                    [[2, 0], [8, 0], [8, 8], [2, 8]],
-                    [[10, 0], [18, 0], [18, 8], [10, 8]],
-                ],
+                "raw_polygons": [upper_line, tall_line, right_fragment],
                 "polygons": [
                     [[2, 0], [18, 0], [18, 8], [2, 8]],
+                    tall_line,
                 ],
-                "source_box_indices": [[0, 1]],
+                "source_box_indices": [[0, 2], [1]],
+            })
+
+            # 第二组复用局部来源 0，削边和原样通过均为一进一出。
+            trimmed_source = [[2, 2], [8, 2], [8, 14], [2, 14]]
+            trimmed_line = [[2, 6], [8, 6], [8, 14], [2, 14]]
+            unchanged_line = [[10, 6], [18, 6], [18, 14], [10, 14]]
+            diagnostic_callback({
+                "stage": "detection_pass",
+                "pass_name": "second",
+                "status": "success",
+                "elapsed_ms": 3.2,
+                "image_indices": [0],
+                "crop_index": 1,
+                "preprocessing": {"inverse_transform": [[1, 0, 12], [0, 1, 2]]},
+                "polygons_by_image": [[trimmed_source, unchanged_line]],
+            })
+            diagnostic_callback({
+                "stage": "second_detection_box_split",
+                "image_index": 0,
+                "crop_index": 1,
+                "raw_polygons": [trimmed_source, unchanged_line],
+                "polygons": [trimmed_line, unchanged_line],
+                "source_box_indices": [0, 1],
+                "split_box_count": 0,
+                "trimmed_box_count": 1,
+                "trimmed_source_box_indices": [0],
             })
             diagnostic_callback({
                 "stage": "detection_final",
@@ -868,17 +912,28 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
                     "candidates": [
                         {
                             "polygon": [[4, 4], [20, 4], [20, 12], [4, 12]],
-                            "source_box_indices": [0, 1],
+                            "source_box_indices": [0, 2],
                         },
                     ],
                     "skipped_boxes": [
                         {
                             "crop_index": 0,
-                            "polygon": [[4, 0], [8, 0], [8, 8], [4, 8]],
-                            "ratio": 1.65,
+                            "polygon": tall_line,
+                            "ratio": 10 / 6,
                         },
                     ],
                 },
+            })
+            diagnostic_callback({
+                "stage": "second_detection_box_split",
+                "image_index": 1,
+                "crop_index": 0,
+                "raw_polygons": [],
+                "polygons": [],
+                "source_box_indices": [],
+                "split_box_count": 0,
+                "trimmed_box_count": 0,
+                "trimmed_source_box_indices": [],
             })
             diagnostic_callback({
                 "stage": "detection_final",
@@ -942,6 +997,7 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
             "x2": 24,
             "width": 22,
         },
+        {"x1": 9, "x2": 24, "width": 15},
     ]
     assert frame0_det["crop_groups"] == [{"x1": 3, "x2": 21, "width": 18, "box_count": 2}]
     assert frame0_det["group_parameters"] == {
@@ -950,6 +1006,21 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
         "crop_margin_px": 40,
     }
     assert frame0_det["second_detection_completed"] is True
+    assert frame0_det["second_split_changes"] == [
+        {
+            "kind": "split",
+            "source_polygon": [[3, 18], [8, 18], [8, 38], [3, 38]],
+            "output_polygons": [
+                [[3, 18], [8, 18], [8, 26], [3, 26]],
+                [[3, 28], [8, 28], [8, 38], [3, 38]],
+            ],
+        },
+        {
+            "kind": "trimmed",
+            "source_polygon": [[10, 18], [15, 18], [15, 30], [10, 30]],
+            "output_polygons": [[[10, 22], [15, 22], [15, 30], [10, 30]]],
+        },
+    ]
     assert frame0_det["second_boxes"] == [
         {
             "polygon": [[3, 18], [15, 18], [15, 26], [3, 26]],
@@ -961,8 +1032,8 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
     assert frame0_det["second_merge_sources"][0] == [[3, 18], [8, 18], [8, 26], [3, 26]]
     assert frame0_det["second_skipped_boxes"] == [
         {
-            "polygon": [[4, 18], [8, 18], [8, 26], [4, 26]],
-            "ratio": 1.65,
+            "polygon": [[3, 28], [8, 28], [8, 38], [3, 38]],
+            "ratio": 1.67,
         },
     ]
     frame1_det = payload["per_frame_detection"]["frame-1"]
@@ -970,10 +1041,12 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
     assert frame1_det["crop_groups"] == []
     assert frame1_det["crops"] == [{"x1": 2, "x2": 32, "width": 30}]
     assert frame1_det["second_detection_completed"] is True
+    assert frame1_det["second_split_changes"] == []
     assert frame1_det["second_boxes"] == []
     frame2_det = payload["per_frame_detection"]["frame-2"]
     assert "crop_groups" not in frame2_det
     assert frame2_det["second_detection_completed"] is False
+    assert "second_split_changes" not in frame2_det
 
     # 核对判向摘要和阶段耗时。
     assert payload["orientation"]["direction"] == 0
@@ -987,6 +1060,6 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
     assert payload["timing"] == {
         "first_det_ms": 18.4,
         "orientation_ms": 1.6,
-        "second_det_ms": 22.6,
+        "second_det_ms": 25.8,
         "rec_ms": 31.2,
     }

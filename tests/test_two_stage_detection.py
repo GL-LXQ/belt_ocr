@@ -545,6 +545,7 @@ def test_second_pass_splits_rows_before_merge_and_ratio_filter(create_backend, d
     assert split_event["source_box_indices"] == ([0, 0, 1, 2] if split_enabled else [0, 1, 2])
     assert split_event["split_box_count"] == int(split_enabled)
     assert split_event["trimmed_box_count"] == 0
+    assert split_event["trimmed_source_box_indices"] == []
     np.testing.assert_array_equal(merge_event["raw_polygons"], split_polygons)
     if split_enabled and merge_enabled:
         merge_sources = [[0, 2], [1, 3]]
@@ -581,21 +582,68 @@ def test_second_pass_splits_rows_before_merge_and_ratio_filter(create_backend, d
         assert line.bbox == [*restored.min(axis=0), *restored.max(axis=0)]
         assert record["source_box_indices"] == merge_sources[index]
 
-    # 现有周期诊断按合并的实际输入索引还原碎片，比例跳过框仍用二检逆变换。
-    diagnostics = build_worker_cycle_diagnostics(["frame-1"], [(image, {})], events)
+    # 周期诊断为拆分、合并和比例跳过还原二检逆变换与 ROI 元数据。
+    metadata = {
+        "scale_x": 2.0,
+        "scale_y": 2.0,
+        "off_x": 1.0,
+        "off_y": 7.0,
+        "output_scale_x": 1.5,
+        "output_scale_y": 2.0,
+    }
+
+    def restore_for_report(polygon):
+        restored = cv2.transform(polygon[None], inverse)[0]
+        roi_points = np.round(restored / 2.0) + [1, 7]
+        return np.round(roi_points * [1.5, 2.0]).astype(int).tolist()
+
+    diagnostics = build_worker_cycle_diagnostics(["frame-1"], [(image, metadata)], events)
     frame = diagnostics["per_frame_detection"]["frame-1"]
     assert len(frame["second_boxes"]) == summary["box_count"]
     expected_merge_sources = [
-        cv2.transform(split_polygons[index][None], inverse)[0].tolist()
+        restore_for_report(split_polygons[index])
         for members in merge_sources
         if len(members) > 1
         for index in members
     ]
     np.testing.assert_array_equal(frame["second_merge_sources"], expected_merge_sources)
     if split_enabled:
+        assert frame["second_split_changes"] == [{
+            "kind": "split",
+            "source_polygon": restore_for_report(glued),
+            "output_polygons": [restore_for_report(polygon) for polygon in left_boxes],
+        }]
         assert frame["second_skipped_boxes"] == []
     else:
+        assert frame["second_split_changes"] == []
         assert frame["second_skipped_boxes"] == [{
-            "polygon": cv2.transform(glued[None], inverse)[0].tolist(),
+            "polygon": restore_for_report(glued),
             "ratio": round(47 / 34, 2),
         }]
+
+
+def test_second_pass_marks_trimmed_sources_in_diagnostics(create_backend):
+    backend, detection, *_ = create_backend()
+    glued = create_polygon(30, 64, 201, 248)
+    single = create_polygon(120, 160, 215, 235)
+    detection.predict.side_effect = [
+        [{"dt_polys": create_direction_polygons()}],
+        [{"dt_polys": [glued, single]}],
+    ]
+
+    # 二检输入在左侧补偿 20px、顶部补偿 198px 后，粘连框内是残行和完整行。
+    image = np.zeros((80, 600, 3), dtype=np.uint8)
+    image[8:16, 52:83] = 150
+    image[29:45, 52:83] = 160
+    image[20:34, 142:179] = 100
+    events = []
+    backend.predict_cycle([image], diagnostic_callback=events.append)
+
+    # 同为一进一出，只有实际削边的框具备削边来源索引。
+    split_event = next(event for event in events if event["stage"] == "second_detection_box_split")
+    assert split_event["source_box_indices"] == [0, 1]
+    assert split_event["split_box_count"] == 0
+    assert split_event["trimmed_box_count"] == 1
+    assert split_event["trimmed_source_box_indices"] == [0]
+    np.testing.assert_array_equal(split_event["polygons"][0], create_polygon(30, 64, 224, 245))
+    np.testing.assert_array_equal(split_event["polygons"][1], single)

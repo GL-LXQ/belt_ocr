@@ -404,6 +404,7 @@ OCR 完成       = 本轮文字处理已有结果，也可能是需要人工复�
 ## 离线调试和回归
 
 - 现场调试时，可在“系统配置”开启“周期调试报告”（`diagnostics.enabled`），保存后随下次监测启动生效。在配置开关旁点击“打开报告”，或双击报告目录中的 `index.html` 离线查看。「周期总览」按流水线展示冷启动抽帧、初筛、主力图满额进度、两次 DET、判向和最终文字，可从对应环节跳到「帧级排查」的帧和画框图层。「OCR 终选」保留候选文字与投票明细。端到端耗时从 START 计至报告提交，超过 5 秒时标预警，频率显示提交时已收到的读数。
+- 「合格帧全链路」的「二检拆 / 合」列可直达各帧的拆框和合框画面。拆框层显示发生拆分或削边的原框与结果框，合框层显示合并前碎片、处理后框和高宽比跳过框。帧级图层快捷键按「无、初筛、一检、二检拆框、二检合框、REC」对应 `1` 到 `6`。
 - 采集、初筛或 OCR 发生故障时会尽力写入诊断。报告写入 `diagnostics.output_dir`（默认 `../debug_cycles`），按 `diagnostics.max_cycles` 滚动保留（默认 20 轮）。报告队列满时跳过本轮，停止监测时取消尚未开始写盘的报告并等待当前写入完成。
 - 排查图片初筛、两次 DET、判向、碎框合并或 REC 时，运行 [OCR 调试脚本](ocr_debug/debug_ocr_image.py)。在项目根目录可执行 `uv run --locked python ocr_debug/debug_ocr_image.py --input "证据图片目录" --input-is-roi`，将目录改成实际证据路径。查看输出的 `summary.json` 和逐图 `result.json`。该脚本输出逐图结果，周期终选和入库由正式周期流程执行。
 - 查看单个粘连文字框的亮度曲线时，在项目根目录执行 `uv run --locked python ocr_debug/debug_vertical_box_split.py --box-image "文字框.png"`。脚本使用正式拆分算法，默认在 `ocr_debug/output/vertical_box_split/` 下保存 `<图名>_split_profile.png`。可通过 `--config` 加载拆分配置，显式传入的拆分参数优先。

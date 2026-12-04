@@ -582,6 +582,9 @@ class PaddleOCRBackend:
                 )
                 split_box_count += len(split_polygons)
                 if diagnostic_callback is not None:
+                    trimmed_source_box_indices = [
+                        detail.source_box_index for detail in split_details if detail.status == "trimmed"
+                    ]
                     diagnostic_callback({
                         "stage": "second_detection_box_split",
                         "image_index": cycle_image_index,
@@ -590,7 +593,8 @@ class PaddleOCRBackend:
                         "polygons": split_polygons,
                         "source_box_indices": split_sources,
                         "split_box_count": sum(detail.status == "split" for detail in split_details),
-                        "trimmed_box_count": sum(detail.status == "trimmed" for detail in split_details),
+                        "trimmed_box_count": len(trimmed_source_box_indices),
+                        "trimmed_source_box_indices": trimmed_source_box_indices,
                     })
 
                 # 合并来源索引对应拆分后的框列表。

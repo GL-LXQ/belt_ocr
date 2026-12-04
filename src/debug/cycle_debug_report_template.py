@@ -1314,6 +1314,27 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       vector-effect: non-scaling-stroke;
     }
 
+    .svg-det2-split-source, .svg-det2-split, .svg-det2-trimmed {
+      fill: none;
+      vector-effect: non-scaling-stroke;
+    }
+
+    .svg-det2-split-source {
+      stroke: #94a3b8;
+      stroke-width: 1.3;
+      stroke-dasharray: 4 3;
+    }
+
+    .svg-det2-split {
+      stroke: #2dd4bf;
+      stroke-width: 1.7;
+    }
+
+    .svg-det2-trimmed {
+      stroke: #fbbf24;
+      stroke-width: 1.7;
+    }
+
     .svg-det2-source {
       fill: rgba(148, 163, 184, 0.06);
       stroke: #94a3b8;
@@ -1477,6 +1498,18 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
     .legend-swatch.is-det2-merged {
       border: 1.5px solid #a78bfa;
       background: rgba(167, 139, 250, 0.24);
+    }
+
+    .legend-swatch.is-det2-split-source {
+      border: 1.5px dashed #94a3b8;
+    }
+
+    .legend-swatch.is-det2-split {
+      border: 1.5px solid #2dd4bf;
+    }
+
+    .legend-swatch.is-det2-trimmed {
+      border: 1.5px solid #fbbf24;
     }
 
     .legend-swatch.is-det2-source {
@@ -2717,11 +2750,12 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
     }
 
     .overview-qualified th:nth-child(1) { width: 10%; }
-    .overview-qualified th:nth-child(2) { width: 12%; }
-    .overview-qualified th:nth-child(3) { width: 12%; }
-    .overview-qualified th:nth-child(4) { width: 25%; }
-    .overview-qualified th:nth-child(5) { width: 8%; }
-    .overview-qualified th:nth-child(6) { width: 33%; }
+    .overview-qualified th:nth-child(2) { width: 11%; }
+    .overview-qualified th:nth-child(3) { width: 11%; }
+    .overview-qualified th:nth-child(4) { width: 20%; }
+    .overview-qualified th:nth-child(5) { width: 9%; }
+    .overview-qualified th:nth-child(6) { width: 19%; }
+    .overview-qualified th:nth-child(7) { width: 20%; }
 
     /* 表格与指标内的跳转按钮：默认使用正常深色字，悬停才浮现柔和蓝底。 */
     .overview-link {
@@ -3231,8 +3265,12 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
                   <button id="layer-none" class="glass-btn" type="button" title="隐藏叠层（快捷键 1）">无</button>
                   <button id="layer-screen" class="glass-btn active" type="button" title="初筛与位移标注（快捷键 2）">初筛</button>
                   <button id="layer-det1" class="glass-btn" type="button" title="第一次检测与文字组（快捷键 3）">一检</button>
-                  <button id="layer-det2" class="glass-btn is-det2-toggle" type="button" title="第二次检测与合并框（快捷键 4）">二检</button>
-                  <button id="layer-rec" class="glass-btn is-ocr-toggle" type="button" title="文字识别与终选框（快捷键 5）">REC</button>
+                  <button id="layer-det2-split" class="glass-btn is-det2-toggle" type="button"
+                          title="第二次检测拆框（快捷键 4）" disabled>二检拆框</button>
+                  <button id="layer-det2" class="glass-btn is-det2-toggle" type="button"
+                          title="第二次检测合框（快捷键 5）">二检合框</button>
+                  <button id="layer-rec" class="glass-btn is-ocr-toggle" type="button"
+                          title="文字识别与终选框（快捷键 6）">REC</button>
                 </div>
                 <div class="glass-bar" aria-label="光学辅助工具">
                   <button id="tool-loupe" class="glass-btn" type="button" title="精密光学放大镜（快捷键 Z，滚轮调倍）">
@@ -4009,13 +4047,13 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           metaNode: qualified.length ? `${qualified.length} 帧` : null,
         });
         const { wrap, body } = createOverviewTable(
-          ['帧号 / 时间', '位移距离 (px)', '一检文字组', '第一次合并文字组', '方向判定', '最终结果映射'],
+          ['帧号 / 时间', '位移距离 (px)', '一检文字组', '第一次合并文字组', '方向判定', '二检拆 / 合', '最终结果映射'],
           'overview-qualified'
         );
         const finalTexts = new Set(report.ocr_final?.recognized_lines || []);
         if (!qualified.length) {
           const cell = body.insertRow().insertCell();
-          cell.colSpan = 6;
+          cell.colSpan = 7;
           cell.className = 'is-muted';
           cell.textContent = '—';
         }
@@ -4077,27 +4115,18 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           if (groupText === '—') groupLink.classList.add('is-muted');
           row.insertCell().append(groupLink);
 
-          // 4. 第一次合并文字组与二检框。
-          const mergeCell = row.insertCell();
-          const mergeStack = document.createElement('div');
-          mergeStack.className = 'overview-cell-stack';
+          // 4. 第一次合并文字组。
           const crops = det?.crop_groups;
-          let mergeText = '—';
+          let cropGroupText = '—';
           if (det?.full_image_fallback) {
-            mergeText = '0 组 · 整图兜底';
+            cropGroupText = '0 组 · 整图兜底';
           } else if (Array.isArray(crops)) {
             const ranges = crops.map((crop) => `${crop.x1}–${crop.x2} (${crop.width}px)`);
-            mergeText = [`${crops.length} 组`, ...ranges].join(' · ');
+            cropGroupText = [`${crops.length} 组`, ...ranges].join(' · ');
           }
-          const mergeLink = jump('det1', mergeText);
-          if (mergeText === '—') mergeLink.classList.add('is-muted');
-          mergeStack.append(mergeLink);
-          if (hasDet2Layer(frame)) {
-            const secondLink = jump('det2', formatSecondBoxes(det));
-            secondLink.classList.add('overview-sub-btn');
-            mergeStack.append(secondLink);
-          }
-          mergeCell.append(mergeStack);
+          const cropGroupLink = jump('det1', cropGroupText);
+          if (cropGroupText === '—') cropGroupLink.classList.add('is-muted');
+          row.insertCell().append(cropGroupLink);
 
           // 5. 判向。
           const orientation = frame.ocr?.orientation;
@@ -4113,7 +4142,31 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           else if (orientationText === '—' || orientationText === '弃权') orientLink.classList.add('is-muted');
           row.insertCell().append(orientLink);
 
-          // 6. 最终结果映射（同帧重复词条按命中状态合并计数）。
+          // 6. 保留所有已完成二检的入口，标记实际拆框或合框的帧。
+          const secondCell = row.insertCell();
+          const secondStack = document.createElement('div');
+          secondStack.className = 'overview-cell-stack';
+          if (hasDet2SplitLayer(frame)) {
+            const splitLink = jump('det2-split', formatSecondSplitChanges(det));
+            splitLink.classList.add('overview-sub-btn', 'is-count-pill');
+            secondStack.append(splitLink);
+          }
+          if (hasDet2Layer(frame)) {
+            const mergeLink = jump('det2', formatSecondBoxes(det, '二检合框'));
+            mergeLink.classList.add('overview-sub-btn');
+            if (det.second_merge_sources?.length || det.second_boxes?.some((box) => box.merged)) {
+              mergeLink.classList.add('is-count-pill');
+            }
+            secondStack.append(mergeLink);
+          }
+          if (secondStack.childNodes.length) {
+            secondCell.append(secondStack);
+          } else {
+            secondCell.className = 'is-muted';
+            secondCell.textContent = '—';
+          }
+
+          // 7. 最终结果映射（同帧重复词条按命中状态合并计数）。
           const recCell = row.insertCell();
           const recLines = document.createElement('span');
           recLines.className = 'overview-rec-lines mono';
@@ -4417,6 +4470,17 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           || det.initial_groups?.length || det.filtered_initial_groups?.length || det.crops?.length);
       }
 
+      function hasDet2SplitLayer(frame) {
+        return Boolean(frame?.ocr?.detection?.second_split_changes?.length);
+      }
+
+      function formatSecondSplitChanges(det) {
+        const changes = det.second_split_changes;
+        const trimmed = changes.filter((change) => change.kind === 'trimmed').length;
+        const split = changes.length - trimmed;
+        return [split && `拆框 ${split}`, trimmed && `削边 ${trimmed}`].filter(Boolean).join(' · ');
+      }
+
       function hasDet2Layer(frame) {
         const det = frame?.ocr?.detection;
         if (!det) return false;
@@ -4426,14 +4490,17 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         return det.second_detection_completed == null && Array.isArray(det.second_boxes) && !ocr?.orientation_unknown && !ocr?.error;
       }
 
-      function formatSecondBoxes(det) {
+      function formatSecondBoxes(det, label = '二检') {
         const boxes = det.second_boxes || [];
-        const text = `二检 ${boxes.length} 框`;
+        const text = `${label} ${boxes.length} 框`;
         const merged = boxes.filter((box) => box.merged).length;
         if (merged) return `${text} · 其中 ${merged} 个合并框`;
         // 合并框可能在后续被跳过，报告仍保留它的原始碎片。
         if (det.second_merge_sources?.length) return `${text} · 有碎框合并`;
         if (boxes.length && boxes.every((box) => box.merged === false)) return `${text} · 未合并`;
+        if (!boxes.length && det.second_detection_completed && Array.isArray(det.second_split_changes)) {
+          return `${text} · 未合并`;
+        }
         return text;
       }
 
@@ -4444,6 +4511,12 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       function resolveEffectiveLayer(frame) {
         if (state.activeLayer === 'none') return 'none';
         if (state.activeLayer === 'det1') return hasDet1Layer(frame) ? 'det1' : 'screen';
+        if (state.activeLayer === 'det2-split') {
+          if (hasDet2SplitLayer(frame)) return 'det2-split';
+          // 保留拆框层的选择，翻到有变动的帧时自动回到拆框层。
+          const hasSplitData = Array.isArray(frame?.ocr?.detection?.second_split_changes);
+          return hasSplitData && hasDet2Layer(frame) ? 'det2' : 'screen';
+        }
         if (state.activeLayer === 'det2') return hasDet2Layer(frame) ? 'det2' : 'screen';
         if (state.activeLayer === 'rec') return hasRecLayer(frame) ? 'rec' : 'screen';
         return 'screen';
@@ -4796,6 +4869,24 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         });
       }
 
+      function renderDet2SplitOverlay(group, frame) {
+        const changes = frame.ocr.detection.second_split_changes;
+
+        // 先画变动来源的虚线框，再画拆分或削边得到的实线框。
+        for (const change of changes) {
+          group.append(createSvg('polygon', {
+            points: pointsToSvgAttr(change.source_polygon),
+            class: 'svg-det2-split-source',
+          }));
+        }
+        for (const change of changes) {
+          const style = change.kind === 'trimmed' ? 'svg-det2-trimmed' : 'svg-det2-split';
+          for (const polygon of change.output_polygons) {
+            group.append(createSvg('polygon', { points: pointsToSvgAttr(polygon), class: style }));
+          }
+        }
+      }
+
       function renderDet2Overlay(group, frame) {
         const det = frame.ocr && frame.ocr.detection;
         if (!det) return;
@@ -4918,15 +5009,26 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           if (det.full_image_fallback) {
             items.push({ swatch: 'is-group-filtered', label: '整图兜底' });
           }
+        } else if (effectiveLayer === 'det2-split') {
+          const changes = det.second_split_changes;
+          let splitCount = 0;
+          let trimmedCount = 0;
+          for (const change of changes) {
+            if (change.kind === 'trimmed') trimmedCount += change.output_polygons.length;
+            else splitCount += change.output_polygons.length;
+          }
+          items.push({ swatch: 'is-det2-split-source', label: `拆前原框 (${changes.length})` });
+          if (splitCount) items.push({ swatch: 'is-det2-split', label: `拆后子框 (${splitCount})` });
+          if (trimmedCount) items.push({ swatch: 'is-det2-trimmed', label: `削边框 (${trimmedCount})` });
         } else if (effectiveLayer === 'det2' && det) {
           const secondBoxes = det.second_boxes || [];
           const mergedCount = secondBoxes.filter((item) => item.merged).length;
+          if ((det.second_merge_sources || []).length) {
+            items.push({ swatch: 'is-det2-source', label: `合并前碎片 (${det.second_merge_sources.length})` });
+          }
           items.push({ swatch: 'is-det1', label: `二检框 (${secondBoxes.length - mergedCount})` });
           if (mergedCount) {
             items.push({ swatch: 'is-det2-merged', label: `合并框 (${mergedCount})` });
-          }
-          if ((det.second_merge_sources || []).length) {
-            items.push({ swatch: 'is-det2-source', label: `合并前碎片 (${det.second_merge_sources.length})` });
           }
           if ((det.second_skipped_boxes || []).length) {
             items.push({ swatch: 'is-det2-skipped', label: `比例跳过 (${det.second_skipped_boxes.length})` });
@@ -5365,10 +5467,6 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
             appendSummaryPart('初步文字组', groupCount, filteredCount ? `（尺寸滤除 ${filteredCount}）` : '');
             appendSummaryPart('第一次合并文字组', countText(cropGroupCount));
             if (det.full_image_fallback) appendSummaryPart('整图兜底');
-            appendSummaryPart(hasDet2Layer(frame) ? formatSecondBoxes(det) : '二检框 —');
-            if ((det.second_skipped_boxes || []).length) {
-              appendSummaryPart('跳过', det.second_skipped_boxes.length);
-            }
           }
           if (orient) {
             if (orient.voted && orient.direction != null) {
@@ -5377,6 +5475,20 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
               appendSummaryPart('判向', `${orient.direction}°`, '(未入档)');
             } else if (orient.reason) {
               appendSummaryPart(`判向弃权 · ${orient.reason}`);
+            }
+          }
+          if (det) {
+            if (hasDet2SplitLayer(frame)) {
+              appendSummaryPart(formatSecondSplitChanges(det));
+            }
+            if (hasDet2Layer(frame)) {
+              const hasSplitData = Array.isArray(det.second_split_changes);
+              appendSummaryPart(formatSecondBoxes(det, hasSplitData ? '二检合框' : '二检'));
+            } else {
+              appendSummaryPart('二检框 —');
+            }
+            if ((det.second_skipped_boxes || []).length) {
+              appendSummaryPart('比例跳过', det.second_skipped_boxes.length);
             }
           }
           if (lines.length) {
@@ -5593,6 +5705,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         el('source-enhanced').classList.toggle('active', effectiveSource === 'enhanced');
 
         const det1Ready = hasDet1Layer(frame);
+        const det2SplitReady = hasDet2SplitLayer(frame);
         const det2Ready = hasDet2Layer(frame);
         const recReady = hasRecLayer(frame);
         const effectiveLayer = resolveEffectiveLayer(frame);
@@ -5603,8 +5716,13 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         det1Button.textContent = det1Ready && firstBoxes ? `一检 ${firstBoxes.length} 框` : '一检';
         det1Button.disabled = !det1Ready;
         det1Button.classList.toggle('active', effectiveLayer === 'det1');
+        const det2SplitButton = el('layer-det2-split');
+        const splitChanges = frame.ocr?.detection?.second_split_changes;
+        det2SplitButton.textContent = Array.isArray(splitChanges) && !det2SplitReady ? '二检拆框 · 无变动' : '二检拆框';
+        det2SplitButton.disabled = !det2SplitReady;
+        det2SplitButton.classList.toggle('active', effectiveLayer === 'det2-split');
         const det2Button = el('layer-det2');
-        det2Button.textContent = det2Ready ? formatSecondBoxes(frame.ocr.detection) : '二检';
+        det2Button.textContent = det2Ready ? formatSecondBoxes(frame.ocr.detection, '二检合框') : '二检合框';
         det2Button.disabled = !det2Ready;
         det2Button.classList.toggle('active', effectiveLayer === 'det2');
         el('layer-rec').disabled = !recReady;
@@ -5678,6 +5796,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           }
         } else if (effectiveLayer === 'det1') {
           renderDet1Overlay(curOverlay, frame, width, height);
+        } else if (effectiveLayer === 'det2-split') {
+          renderDet2SplitOverlay(curOverlay, frame);
         } else if (effectiveLayer === 'det2') {
           renderDet2Overlay(curOverlay, frame);
         } else if (effectiveLayer === 'rec') {
@@ -5704,7 +5824,9 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         btn.dataset.layer = targetLayer;
         btn.append(label || (frame ? `#${padFrame(frame.frame_index)} ↗` : frameId));
         if (frame) {
-          const layerHint = { screen: '初筛', det1: '一检文字组', det2: '二检框', rec: '识别框' }[targetLayer];
+          const layerHint = {
+            screen: '初筛', det1: '一检文字组', 'det2-split': '二检拆框', det2: '二检合框', rec: '识别框',
+          }[targetLayer];
           btn.title = `跳转到第 ${padFrame(frame.frame_index)} 帧并查看${layerHint}`;
           btn.addEventListener('click', () => jumpToFrame(frame, targetLayer));
         } else {
@@ -6306,6 +6428,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         el('layer-none').addEventListener('click', () => setActiveLayer('none'));
         el('layer-screen').addEventListener('click', () => setActiveLayer('screen'));
         el('layer-det1').addEventListener('click', () => setActiveLayer('det1'));
+        el('layer-det2-split').addEventListener('click', () => setActiveLayer('det2-split'));
         el('layer-det2').addEventListener('click', () => setActiveLayer('det2'));
         el('layer-rec').addEventListener('click', () => setActiveLayer('rec'));
 
@@ -6355,9 +6478,11 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
             setActiveLayer('screen');
           } else if (event.key === '3' && hasDet1Layer(currentFrame)) {
             setActiveLayer('det1');
-          } else if (event.key === '4' && hasDet2Layer(currentFrame)) {
+          } else if (event.key === '4' && hasDet2SplitLayer(currentFrame)) {
+            setActiveLayer('det2-split');
+          } else if (event.key === '5' && hasDet2Layer(currentFrame)) {
             setActiveLayer('det2');
-          } else if (event.key === '5' && hasRecLayer(currentFrame)) {
+          } else if (event.key === '6' && hasRecLayer(currentFrame)) {
             setActiveLayer('rec');
           } else if ((event.key === 'e' || event.key === 'E') && currentFrame && currentFrame.enhanced_image_path) {
             setImageSource(state.imageSource === 'enhanced' ? 'raw' : 'enhanced');
