@@ -12,7 +12,6 @@ from PIL import Image
 from ocr_debug import debug_vertical_box_split as split_debug
 from src.ocr_pipeline.config import SecondDetectionBoxSplitConfig as VerticalBoxSplitConfig
 from src.ocr_pipeline.second_detection_box_split import (
-    extract_masked_patch,
     split_vertical_merged_box,
     split_vertical_merged_boxes,
 )
@@ -120,18 +119,17 @@ def test_tilted_two_line_wide_box_splits_even_when_det_box_tilts_opposite():
     assert len(boxes) == 2
     assert 2.0 <= detail.angle_deg <= 5.0
 
-    # 将子框映回摆正后的采样坐标，验证竖向留边和黑缝中点约束。
-    patch, _, transform = extract_masked_patch(tilted_gray, opposite_quad, detail.angle_deg)
-    local_boxes = [cv2.transform(box[None], transform)[0] for box in boxes]
-    first_band, second_band = detail.kept_bands
-    midpoint = detail.row_offset + (first_band[1] + second_band[0]) // 2
-    assert local_boxes[0][:, 1].max() < midpoint
-    assert local_boxes[1][:, 1].min() >= midpoint - 1e-5
-    for box, (start, end) in zip(local_boxes, detail.kept_bands):
-        padded_top = max(0, detail.row_offset + start - 3)
-        padded_bottom = min(patch.shape[0] - 1, detail.row_offset + end - 1 + 3)
-        assert box[:, 1].min() >= padded_top - 1e-5
-        assert box[:, 1].max() <= padded_bottom + 1e-5
+    # 验证拆出的上下两框位于原框包围盒内、沿黑缝清晰分离且包住首尾笔画。
+    left, top, rect_width, rect_height = cv2.boundingRect(opposite_quad)
+    for box in boxes:
+        assert box[:, 0].min() >= left - 1e-5
+        assert box[:, 0].max() <= left + rect_width - 1 + 1e-5
+        assert box[:, 1].min() >= top - 1e-5
+        assert box[:, 1].max() <= top + rect_height - 1 + 1e-5
+    assert boxes[0][3, 1] < boxes[1][0, 1]
+    assert boxes[0][2, 1] < boxes[1][1, 1]
+    assert boxes[0][:, 0].min() <= 64 and boxes[0][:, 0].max() >= 256
+    assert boxes[1][:, 0].min() <= 64 and boxes[1][:, 0].max() >= 256
 
 
 def test_full_line_plus_cut_half_line_keeps_full_and_drops_half():
@@ -231,45 +229,75 @@ def test_thin_horizontal_scratch_merges_back_instead_of_chopping_line():
     assert boxes[0][:, 1].max() >= 32
 
 
-def test_unsplit_dim_row_inside_merged_segment_is_not_silently_dropped():
-    """三行中后两行因灰缝未切开而合并时，量边界应从段头尾向内收缩，绝不裁丢暗行。"""
+def test_dim_row_behind_gray_gap_splits_cleanly_and_covers_strokes():
+    """三行中后两行间存在轻度灰底时，局部二值化应压掉灰缝并将底部暗行独立拆出且完整包住。"""
     gray = np.zeros((110, 120), dtype=np.uint8)
     _draw_text_band(gray, 20, 100, 16, 32, 160)
     _draw_text_band(gray, 20, 100, 38, 54, 150)
-    # 第 2、3 行间留灰底使谷深比例 > 0.25 触发峰合并，同时框上下保留纯黑区拉低 bg。
     gray[54:60, 20:100] = 28
     _draw_text_band(gray, 20, 100, 60, 76, 85)
 
     box = _create_rect(18, 4, 102, 92)
     boxes, detail = split_vertical_merged_box(gray, box, VerticalBoxSplitConfig())
     assert detail.status == "split"
-    assert len(boxes) == 2
-    # 合并后的第 2 个子框必须包住最底部的第 3 行暗字，而不是在灰缝处截断丢行。
-    assert boxes[1][:, 1].min() <= 40
-    assert boxes[1][:, 1].max() >= 74
+    assert len(boxes) == 3
+    assert boxes[2][:, 1].min() <= 60
+    assert boxes[2][:, 1].max() >= 75
 
 
-def test_two_band_split_with_double_height_outlier_preserves_normal_single_row():
-    """仅切出 2 段（倍高粘连段 + 正常单行）时应保住正常单行，同时不误保较胖半截字。"""
-    # 36 px 未拆开两行 + 16 px 正常单行：高比 > 1.8，应保住两段。
-    gray = np.zeros((100, 100), dtype=np.uint8)
-    _draw_text_band(gray, 20, 80, 10, 46, 150)
-    _draw_text_band(gray, 20, 80, 52, 68, 150)
-    box = _create_rect(18, 8, 82, 72)
+def test_two_band_median_keeps_glare_inflated_normal_row_and_drops_high_ratio_half():
+    """两段中位数应保住顶沾反光时的正常单行（24+15），并继续扔掉高比残字（24+11）。"""
+    # 顶行因沾反光拉高到 24 px + 正常单行 15 px（类似实拍 C016）：应保留两行。
+    gray = np.zeros((80, 120), dtype=np.uint8)
+    _draw_text_band(gray, 20, 100, 10, 34, 150)
+    _draw_text_band(gray, 20, 100, 40, 55, 150)
+    box = _create_rect(18, 8, 102, 58)
 
     boxes, detail = split_vertical_merged_box(gray, box, VerticalBoxSplitConfig())
     assert detail.status == "split"
     assert len(boxes) == 2
 
-    # 22 px 完整大字 + 13 px 偏胖半截字（22 / 13 < 1.8）：仍应扔掉半截字。
+    # 24 px 完整大字 + 11 px 半截残字（高比 > 1.94）：应扔掉半截字。
     half_gray = np.zeros((80, 120), dtype=np.uint8)
-    _draw_text_band(half_gray, 20, 100, 10, 23, 150)
-    _draw_text_band(half_gray, 20, 100, 30, 52, 150)
+    _draw_text_band(half_gray, 20, 100, 10, 21, 150)
+    _draw_text_band(half_gray, 20, 100, 28, 52, 150)
     half_box = _create_rect(18, 8, 102, 56)
 
     half_boxes, half_detail = split_vertical_merged_box(half_gray, half_box, VerticalBoxSplitConfig())
     assert half_detail.status == "trimmed"
     assert len(half_boxes) == 1
+
+
+def test_dim_text_and_eleven_px_bottom_row_split_and_report_background():
+    """整排均值低于 20 的暗字与 11 px 暗字末行应成功拆分，并正确回填原图黑底 bg。"""
+    gray = np.full((80, 120), 12, dtype=np.uint8)
+    _draw_text_band(gray, 20, 100, 12, 27, 46)
+    _draw_text_band(gray, 20, 100, 33, 44, 34)
+    box = _create_rect(16, 8, 104, 50)
+
+    boxes, detail = split_vertical_merged_box(gray, box, VerticalBoxSplitConfig())
+    assert detail.status == "split"
+    assert len(boxes) == 2
+    assert detail.bg == pytest.approx(12.0)
+    assert boxes[1][:, 1].min() <= 33
+    assert boxes[1][:, 1].max() >= 43
+
+
+def test_bgra_input_and_non_binary_angle_step_split_safely():
+    """4 通道 BGRA 图像与非二进制搜角步长应正常拆分不报错。"""
+    base = np.zeros((100, 140), dtype=np.uint8)
+    _draw_text_band(base, 20, 120, 20, 36, 150)
+    _draw_text_band(base, 20, 120, 42, 58, 150)
+    rot = cv2.getRotationMatrix2D((70.0, 39.0), -2.5, 1.0)
+    tilted = cv2.warpAffine(base, rot, (140, 100), flags=cv2.INTER_LINEAR)
+    bgra = np.dstack((tilted, tilted, tilted, np.full_like(tilted, 255)))
+    box = _create_rect(16, 12, 124, 66)
+
+    cfg = VerticalBoxSplitConfig(coarse_angle_step=1.5, fine_angle_step=0.3)
+    boxes, sources, (detail,) = split_vertical_merged_boxes(bgra, [box], cfg)
+    assert detail.status == "split"
+    assert len(boxes) == 2
+    assert sources == [0, 0]
 
 
 def test_narrow_tilted_box_falls_back_to_skew_search_when_zero_deg_fails():

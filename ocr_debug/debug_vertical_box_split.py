@@ -40,9 +40,19 @@ HEADER_HEIGHT = 72
 PANEL_GAP = 12
 
 
-def _save_split_profile_image(detail: BoxSplitDetail, output_path: Path) -> None:
-    """绘制单个候选框的拉平蒙版小图与左右拍扁亮度曲线对照图。"""
-    if detail.patch is None or detail.smooth is None or detail.smooth.size == 0:
+def _save_split_profile_image(
+    detail: BoxSplitDetail,
+    output_path: Path,
+    *,
+    is_grayscale_fallback: bool = False,
+) -> None:
+    """绘制单个候选框的拉平蒙版小图与逐排投影曲线对照图。"""
+    curve = (
+        detail.smooth
+        if is_grayscale_fallback
+        else (detail.profile if detail.profile is not None else detail.smooth)
+    )
+    if detail.patch is None or curve is None or curve.size == 0:
         return
 
     patch = detail.patch
@@ -66,16 +76,17 @@ def _save_split_profile_image(detail: BoxSplitDetail, output_path: Path) -> None
 
     chart_w = 240
     chart = np.full((zoom_h, chart_w, 3), (16, 21, 30), dtype=np.uint8)
-    max_val = max(float(np.max(detail.smooth)), detail.bg + 1.0, 30.0)
-    bg_x = int(round((detail.bg / max_val) * (chart_w - 20))) + 10
-    cv2.line(chart, (bg_x, 0), (bg_x, zoom_h - 1), (80, 96, 120), 1)
+    max_val = max(float(np.max(curve)), (detail.bg + 1.0) if is_grayscale_fallback else 30.0, 30.0)
+    if is_grayscale_fallback:
+        bg_x = int(round((detail.bg / max_val) * (chart_w - 20))) + 10
+        cv2.line(chart, (bg_x, 0), (bg_x, zoom_h - 1), (80, 96, 120), 1)
 
     for cut in detail.valley_cuts:
         cut_y = (detail.row_offset + cut) * scale
         cv2.line(chart, (0, cut_y), (chart_w - 1, cut_y), (255, 98, 107), 1)
 
     points = []
-    for row_idx, value in enumerate(detail.smooth):
+    for row_idx, value in enumerate(curve):
         px = int(round((float(value) / max_val) * (chart_w - 20))) + 10
         py = int(round((detail.row_offset + row_idx + 0.5) * scale))
         points.append((px, py))
@@ -96,13 +107,13 @@ def _save_split_profile_image(detail: BoxSplitDetail, output_path: Path) -> None
         f"原框 #{detail.source_box_index} · {detail.status} · 角度 {detail.angle_deg:+.1f}° "
         f"· 留 {len(kept_heights)} 行 {kept_heights} / 扔 {len(dropped_heights)} 行 {dropped_heights}"
     )
-    drawing.text((10, 8), title, font=title_font, fill="#f2f5fa")
-    drawing.text(
-        (10, 32),
-        f"绿=保留行  黄=扔掉半截/细带  红线=黑缝切点  黑底bg={detail.bg:.1f}",
-        font=small_font,
-        fill="#a3b0c2",
+    subtitle = (
+        f"灰度输入曲线（未达拆分门槛）  黑底bg={detail.bg:.1f}"
+        if is_grayscale_fallback
+        else f"绿=保留行  黄=扔掉半截/细带  红线=黑缝切点  白点占比曲线  原图黑底bg={detail.bg:.1f}"
     )
+    drawing.text((10, 8), title, font=title_font, fill="#f2f5fa")
+    drawing.text((10, 32), subtitle, font=small_font, fill="#a3b0c2")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(output_path)
 
@@ -119,14 +130,13 @@ def save_box_image_profile(input_path: Path, output_path: Path, config: Vertical
         拆分函数输出的文字框数量。
     """
     gray = convert_to_grayscale(debug.read_image(input_path))
-    if gray.dtype != np.uint8:
-        gray = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
     height, width = gray.shape
     box = np.array([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]], dtype=np.float32)
     boxes, _, (detail,) = split_vertical_merged_boxes(gray, [box], config)
 
-    # 低于拆分门槛时，补算曲线用于查看输入亮度。
-    if detail.smooth is None:
+    # 低于拆分门槛时，补算灰度曲线用于查看输入亮度。
+    is_grayscale_fallback = detail.smooth is None
+    if is_grayscale_fallback:
         valid_mask = np.ones_like(gray, dtype=bool)
         clip_value = float(np.percentile(gray, config.glare_clip_percentile))
         profile, smooth, row_offset, _ = compute_masked_profile(gray, valid_mask, clip_value)
@@ -140,7 +150,7 @@ def save_box_image_profile(input_path: Path, output_path: Path, config: Vertical
             valid_mask=valid_mask,
         )
 
-    _save_split_profile_image(detail, output_path)
+    _save_split_profile_image(detail, output_path, is_grayscale_fallback=is_grayscale_fallback)
     return len(boxes)
 
 
@@ -473,7 +483,7 @@ def main() -> int:
     parser.add_argument("--device", default=None, help="可选覆盖推理设备，例如 macOS 上可传 cpu")
     parser.add_argument("--min-split-box-height", type=int, help="触发拆分的最小框高度（px）")
     parser.add_argument("--max-skew-angle", type=float, help="微角搜索上限（±度）")
-    parser.add_argument("--valley-ratio", type=float, help="黑缝深度门槛比例")
+    parser.add_argument("--valley-ratio", type=float, help="暗排白点占比上限比例（相对邻近峰值）")
     parser.add_argument("--min-gap-height", type=int, help="认作行间黑缝的最小缝宽（px）")
     parser.add_argument("--min-line-height", type=int, help="完整行最小高度（px）")
     parser.add_argument("--min-height-ratio", type=float, help="留整扔半比例门槛")

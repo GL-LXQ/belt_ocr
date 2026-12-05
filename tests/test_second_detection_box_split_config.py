@@ -15,7 +15,7 @@ def test_split_defaults_agree_with_repository_yaml():
         "max_skew_angle": 6.0,
         "valley_ratio": 0.25,
         "min_gap_height": 3,
-        "min_line_height": 12,
+        "min_line_height": 11,
         "min_height_ratio": 0.68,
     }
     expected_defaults = {

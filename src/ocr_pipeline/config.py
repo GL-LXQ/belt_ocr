@@ -18,7 +18,7 @@ class SecondDetectionBoxSplitConfig(BaseModel):
     max_skew_angle: float = Field(default=6.0, ge=0, lt=45)
     valley_ratio: float = Field(default=0.25, ge=0, le=1)
     min_gap_height: int = Field(default=3, ge=0)
-    min_line_height: int = Field(default=12, gt=0)
+    min_line_height: int = Field(default=11, gt=0)
     min_height_ratio: float = Field(default=0.68, ge=0, le=1)
 
     # 宽框常规搜角，窄框仅在水平拆分失败后补搜。

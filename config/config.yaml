@@ -53,10 +53,10 @@ ocr:
     enabled: true    # 用行间黑缝拆分第二次 DET 的上下粘连框。
     min_split_box_height: 24    # 允许尝试拆分的最小框高度，单位像素。
     max_skew_angle: 6.0    # 围绕水平线搜角的最大偏角，单位度。0 关闭搜角。
-    valley_ratio: 0.25    # 谷底高于背景的部分最多占较暗侧峰值的比例。
+    valley_ratio: 0.25    # 暗排白点占比相对邻近最高值的上限比例。
     min_gap_height: 3    # 连续黑缝的最小高度，单位像素。0 跳过缝宽检查。
-    min_line_height: 12    # 完整文字行的最小高度，单位像素。
-    min_height_ratio: 0.68    # 完整文字行高度至少占单行标尺高度的比例。
+    min_line_height: 11    # 完整文字行的最小高度，单位像素。
+    min_height_ratio: 0.68    # 完整文字行有效高度至少占候选行高中位数的比例。
   second_det_box_merge:
     enabled: true    # 合并第二次 DET 中互为唯一候选的两个碎框。
     min_vertical_overlap_ratio: 0.45    # 上下重叠占较矮投影框高度的最低比例。
