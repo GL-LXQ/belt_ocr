@@ -8,6 +8,12 @@ export type OcrCategoryItem = {
   text: string
 }
 
+export interface OriginalSearchHit {
+  text: string
+  segments: TextSegment[]
+  tooltip: string
+}
+
 export interface RecordSummaryView {
   mode: 'empty' | 'slots' | 'plain'
   longText: string
@@ -19,6 +25,8 @@ export interface RecordSummaryView {
   plainText: string
   plainSegments: TextSegment[]
   tooltip: string
+  highlightSearch: boolean
+  originalSearchHit: OriginalSearchHit | null
 }
 
 export interface DetailOcrEntry {
@@ -91,20 +99,95 @@ function buildPlainPreview(lines: string[], search?: HistorySearch): TextSegment
   return preview
 }
 
+type SearchCategory = 'long' | '8' | '3' | '2' | 'plain'
+
+// 将条目类别或标准位数文本映射为搜索匹配类别。
+function resolveSearchCategory(text: string, category?: string | null): SearchCategory {
+  const normalized = normalizeCategory(category)
+  if (normalized !== 'other') return normalized
+  if (text.length > 8) return 'long'
+  if (text.length === 8) return '8'
+  if (text.length === 3) return '3'
+  if (text.length === 2) return '2'
+  return 'plain'
+}
+
+// 仅在模型已预审且主动文字搜索命中原 OCR 时返回命中提示，平时保持单行。
+function buildOriginalSearchHit(
+  lines: string[],
+  items: OcrCategoryItem[] | null | undefined,
+  search?: HistorySearch,
+): OriginalSearchHit | null {
+  if (!search) return null
+  const entries =
+    items && items.length > 0
+      ? items
+          .map((item) => {
+            const text = item.text.trim()
+            return { text, category: resolveSearchCategory(text, item.category) }
+          })
+          .filter((entry) => Boolean(entry.text))
+      : lines
+          .map((line) => {
+            const text = line.trim()
+            return { text, category: resolveSearchCategory(text) }
+          })
+          .filter((entry) => Boolean(entry.text))
+
+  if (!entries.length) return null
+  const segments: TextSegment[] = []
+  let hasMatch = false
+  for (const [index, entry] of entries.entries()) {
+    if (index > 0) segments.push({ text: ' · ', matched: false })
+    const itemSegments = search.splitText(entry.text, entry.category)
+    if (itemSegments.some((segment) => segment.matched)) hasMatch = true
+    segments.push(...itemSegments)
+  }
+  if (!hasMatch) return null
+  const text = entries.map((entry) => entry.text).join(' · ')
+  return { text, segments, tooltip: `原 OCR：${text}` }
+}
+
+// 生成模型已预审记录的悬停说明，保留模型建议与原 OCR 对照。
+function buildSuggestionTooltip(
+  modelId: string,
+  suggestionLines: string[],
+  originalLines: string[],
+): string {
+  const label = modelId === 'mock' ? '模拟预审' : '模型预审'
+  const suggestionText = suggestionLines.join(' · ') || '--'
+  const cleanedOriginal = originalLines.map((line) => line.trim()).filter(Boolean)
+  const sameAsOriginal =
+    cleanedOriginal.length === suggestionLines.length &&
+    cleanedOriginal.every((line, index) => line === suggestionLines[index])
+  if (sameAsOriginal) return `${label}：${suggestionText}`
+  const originalText = cleanedOriginal.length ? cleanedOriginal.join(' · ') : '无'
+  return `${label}：${suggestionText}\n原 OCR：${originalText}`
+}
+
 /**
- * 将周期记录整理为历史表格单行结构化摘要。
+ * 将周期记录整理为历史表格展示数据；模型已预审时优先展示模型建议。
  * Args:
  *   record: 当前周期记录。
  *   search: 已提交的文字搜索条件。
  * Returns:
- *   RecordSummaryView // 空状态、分槽胶囊结构或纯文本回退摘要
+ *   RecordSummaryView // 空状态、分槽数据或纯文本回退结果
  */
 export function buildRecordSummary(record: CycleRecord, search?: HistorySearch): RecordSummaryView {
-  const lines = effectiveLines(record)
-  const items = getEffectiveItems(record)
-  const hasCategorizedItems = Boolean(items && items.some((item) => item.category && item.text.trim()))
+  const originalLines = effectiveLines(record)
+  const originalItems = getEffectiveItems(record)
+  const isPending = reviewStatus(record) === 'pending'
+  const suggestion = isPending ? (record.model_review_suggestion ?? null) : null
+  const lines = suggestion
+    ? suggestion.items.map((item) => item.text.trim()).filter(Boolean)
+    : originalLines
+  const items = suggestion ? suggestion.items : originalItems
+  const hasCategorizedItems = Boolean(
+    items && items.some((item) => item.category && item.text.trim()),
+  )
+  const mainSearch = suggestion ? undefined : search
 
-  // 准备空摘要和悬停时显示的完整原文。
+  // 准备空摘要和悬停时显示的完整文字。
   const summary: RecordSummaryView = {
     mode: 'empty',
     longText: '',
@@ -115,7 +198,13 @@ export function buildRecordSummary(record: CycleRecord, search?: HistorySearch):
     missingLabels: [],
     plainText: '--',
     plainSegments: [],
-    tooltip: lines.join('\n'),
+    tooltip: suggestion
+      ? buildSuggestionTooltip(suggestion.model_id, lines, originalLines)
+      : lines.join('\n'),
+    highlightSearch: !suggestion,
+    originalSearchHit: suggestion
+      ? buildOriginalSearchHit(originalLines, originalItems, search)
+      : null,
   }
   if (!lines.length && !hasCategorizedItems) return summary
 
@@ -124,7 +213,7 @@ export function buildRecordSummary(record: CycleRecord, search?: HistorySearch):
   if (canUseSlotView) {
     const slots = splitOcrSlots(lines, items)
     const missingLabels: string[] = []
-    if (reviewStatus(record) === 'pending') {
+    if (isPending && !suggestion) {
       if (!slots.longText) missingLabels.push('缺>8位')
       if (!slots.serials.length) missingLabels.push('缺8位')
       if (!slots.code3) missingLabels.push('缺3位')
@@ -134,14 +223,14 @@ export function buildRecordSummary(record: CycleRecord, search?: HistorySearch):
       ...summary,
       ...slots,
       mode: 'slots',
-      displaySerial: search?.selectSerial(slots.serials) ?? slots.serials[0] ?? '',
+      displaySerial: mainSearch?.selectSerial(slots.serials) ?? slots.serials[0] ?? '',
       missingLabels: missingLabels.slice(0, 2),
       plainText: '',
     }
   }
 
   // 用逐行匹配后的片段组成纯文本摘要。
-  const plainSegments = buildPlainPreview(lines, search)
+  const plainSegments = buildPlainPreview(lines, mainSearch)
   return {
     ...summary,
     mode: 'plain',

@@ -243,7 +243,7 @@ describe('历史页布局还原', () => {
     ])
   })
 
-  it('展示多选、序号及原有六列，待复核行突出显示并仅在底部显示总数', async () => {
+  it('展示多选、序号、>8位、8位及基础列，待复核行突出显示并仅在底部显示总数', async () => {
     record = { ...record, final_frequency_hz: 52.1258, original_frequency_hz: 52.1258 }
     const wrapper = mountPage()
     await flushPromises()
@@ -252,7 +252,8 @@ describe('历史页布局还原', () => {
       '序号',
       '机器',
       '时间',
-      'OCR 结果摘要',
+      '>8位',
+      '8位',
       '最终频率',
       '状态',
       '操作',
@@ -262,14 +263,15 @@ describe('历史页布局还原', () => {
       '1',
       record.machine_name,
       formatDate(record.finish_time),
-      'BATCH20261016G3位0032位451234567A',
+      'BATCH20261016G',
+      '1234567A',
       '52.1258 Hz',
       '待复核',
       '去复核',
     ])
     expect(wrapper.get('tbody tr').classes()).toContain('history-row-pending')
-    expect(wrapper.get('tbody .ocr-chip-main').text()).toBe('BATCH20261016G')
-    expect(wrapper.get('tbody .history-record-summary [title]').attributes('title')).toBe(
+    expect(wrapper.get('tbody .history-model-text').text()).toBe('BATCH20261016G')
+    expect(wrapper.get('tbody .history-record-model [title]').attributes('title')).toBe(
       record.recognized_lines.join('\n'),
     )
     expect(wrapper.find('.table-heading').exists()).toBe(false)
@@ -348,12 +350,14 @@ describe('历史页布局还原', () => {
     }
     const wrapper = mountPage()
     await flushPromises()
-    expect(wrapper.get('tbody .history-record-summary').text()).toBe('FINAL LINE；SECOND')
+    expect(wrapper.get('tbody .history-record-model').text()).toBe('FINAL LINE；SECOND')
+    expect(wrapper.get('tbody .history-record-serial').text()).toBe('--')
     expect(wrapper.get('tbody .history-frequency').text()).toBe('—')
     record = { ...record, reviewed_lines: [] }
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(wrapper.get('tbody .history-record-summary').text()).toBe('--')
+    expect(wrapper.get('tbody .history-record-model').text()).toBe('--')
+    expect(wrapper.get('tbody .history-record-serial').text()).toBe('--')
   })
 
   it('待复核详情采用顶部暗房、通栏抬头、醒目警告条与左三右二复核矩阵', async () => {
@@ -885,7 +889,7 @@ describe('历史页布局还原', () => {
       url.pathname === '/api/v1/records' ? pending.promise : defaultRespond(url, options)
     await wrapper.get('input[aria-label="搜索识别文字"]').setValue('FILTER1')
     await wrapper.get('form').trigger('submit')
-    expect(wrapper.findAll('th')).toHaveLength(8)
+    expect(wrapper.findAll('th')).toHaveLength(9)
     expect(wrapper.get('.history-view-button').attributes('disabled')).toBeDefined()
     expect(wrapper.get('.results-content').attributes('inert')).toBeDefined()
     expect(wrapper.get('.pagination').text()).toContain('共 1 条')
@@ -900,7 +904,7 @@ describe('历史页布局还原', () => {
     await wrapper.get('input[aria-label="搜索识别文字"]').setValue('FILTER2')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(wrapper.findAll('th')).toHaveLength(8)
+    expect(wrapper.findAll('th')).toHaveLength(9)
     expect(wrapper.get('[role="alert"]').text()).toContain('查询失败')
     expect(wrapper.get('.pagination').text()).toContain('共 0 条')
     expect(wrapper.get('.record-update-error').text()).toContain('显示上次查询结果')
@@ -1214,16 +1218,18 @@ describe('历史列表与只读详情的文字搜索', () => {
   it('提交后展示第三条命中编号，未提交的草稿和清除操作分别保留、移除高亮', async () => {
     const wrapper = mountPage()
     await flushPromises()
-    const summary = wrapper.get('.history-ocr-summary')
-    expect(summary.get('.ocr-chip-serial').text()).toBe('4226152E×4')
-    expect(getMarkedText(summary)).toEqual([])
+    const row = wrapper.get('tbody tr')
+    expect(row.get('.history-serial-text').text()).toBe('4226152E×4')
+    expect(getMarkedText(row)).toEqual([])
 
     // 提交带空白的搜索词，再修改输入框草稿。
     await submitTextQuery(wrapper, '1 54e')
     await wrapper.get('input[aria-label="搜索识别文字"]').setValue('153E')
-    expect(summary.get('.ocr-chip-serial').text()).toBe('4226154E×4')
-    expect(getMarkedText(summary.get('.ocr-chip-serial'))).toEqual(['154E'])
-    expect(summary.attributes('title')).toBe(record.recognized_lines.join('\n'))
+    expect(row.get('.history-serial-text').text()).toBe('4226154E×4')
+    expect(getMarkedText(row.get('.history-serial-text'))).toEqual(['154E'])
+    expect(row.get('.history-model-cell').attributes('title')).toBe(
+      record.recognized_lines.join('\n'),
+    )
     await openRecord(wrapper)
     expect(getMarkedText(wrapper.get('.history-read-serial-grid'))).toEqual(['154E', '154e'])
     await wrapper.get('.history-footer-close').trigger('click')
@@ -1231,19 +1237,19 @@ describe('历史列表与只读详情的文字搜索', () => {
     // 移除已提交的文字标签，恢复第一条编号。
     await wrapper.get('.history-applied-tags .el-tag__close').trigger('click')
     await flushPromises()
-    expect(summary.get('.ocr-chip-serial').text()).toBe('4226152E×4')
-    expect(getMarkedText(summary)).toEqual([])
+    expect(row.get('.history-serial-text').text()).toBe('4226152E×4')
+    expect(getMarkedText(row)).toEqual([])
 
     // 提交空白或重置筛选都会清除命中。
     await submitTextQuery(wrapper, '154E')
     await submitTextQuery(wrapper, '   ')
-    expect(summary.get('.ocr-chip-serial').text()).toBe('4226152E×4')
-    expect(getMarkedText(summary)).toEqual([])
+    expect(row.get('.history-serial-text').text()).toBe('4226152E×4')
+    expect(getMarkedText(row)).toEqual([])
     await submitTextQuery(wrapper, '154E')
     await wrapper.get('.history-reset-btn').trigger('click')
     await flushPromises()
-    expect(summary.get('.ocr-chip-serial').text()).toBe('4226152E×4')
-    expect(getMarkedText(summary)).toEqual([])
+    expect(row.get('.history-serial-text').text()).toBe('4226152E×4')
+    expect(getMarkedText(row)).toEqual([])
   })
 
   it('组合查询按 8 位专属条件选编号，列表与详情合并同一条内的重叠命中', async () => {
@@ -1261,11 +1267,11 @@ describe('历史列表与只读详情的文字搜索', () => {
     await wrapper.get('input[aria-label="8 位文字"]').setValue('154e')
     await submitTextQuery(wrapper, '2615')
 
-    // 首条编号也命中主条件，胶囊优先展示命中追加条件的第三条。
-    const summary = wrapper.get('.history-ocr-summary')
-    expect(summary.get('.ocr-chip-serial').text()).toBe('4226154E×4')
-    expect(getMarkedText(summary)).toEqual(['2615', '26154E'])
-    expect(summary.find('small mark, mark mark').exists()).toBe(false)
+    // 首条编号也命中主条件，8位编号列优先展示命中追加条件的第三条。
+    const row = wrapper.get('tbody tr')
+    expect(row.get('.history-serial-text').text()).toBe('4226154E×4')
+    expect(getMarkedText(row)).toEqual(['2615', '26154E'])
+    expect(row.find('small mark, mark mark').exists()).toBe(false)
 
     // 详情保留原顺序，每个编号单独标记自己的命中。
     await openRecord(wrapper)
@@ -1286,20 +1292,20 @@ describe('历史列表与只读详情的文字搜索', () => {
       await flushPromises()
     }
     await removeTag('文字：2615')
-    expect(getMarkedText(summary)).toEqual(['154E'])
-    expect(summary.get('.ocr-chip-serial').text()).toBe('4226154E×4')
+    expect(getMarkedText(row)).toEqual(['154E'])
+    expect(row.get('.history-serial-text').text()).toBe('4226154E×4')
     await removeTag('8 位文字：154e')
-    expect(getMarkedText(summary)).toEqual([])
-    expect(summary.get('.ocr-chip-serial').text()).toBe('4226152E×4')
+    expect(getMarkedText(row)).toEqual([])
+    expect(row.get('.history-serial-text').text()).toBe('4226152E×4')
   })
 
-  it('不限位数搜索标出四个槽位，限定 3 位后只标出对应的生效文字', async () => {
+  it('不限位数搜索标出型号和 8 位编号，限定 3 位后详情只标出对应的生效文字', async () => {
     const wrapper = mountPage()
     await flushPromises()
     await submitTextQuery(wrapper, '15')
-    const summary = wrapper.get('.history-ocr-summary')
-    expect(summary.findAll('.ocr-chip-meta').map(getMarkedText)).toEqual([['15'], ['15']])
-    expect(getMarkedText(summary)).toEqual(['15', '15', '15', '15', '15'])
+    const row = wrapper.get('tbody tr')
+    expect(getMarkedText(row.get('.history-record-model'))).toEqual(['15', '15'])
+    expect(getMarkedText(row.get('.history-record-serial'))).toEqual(['15'])
     await openRecord(wrapper)
     expect(wrapper.findAll('.history-codes-left .history-slot-line').map(getMarkedText)).toEqual([
       ['15', '15'],
@@ -1309,11 +1315,10 @@ describe('历史列表与只读详情的文字搜索', () => {
     expect(wrapper.find('.history-slot-key mark').exists()).toBe(false)
     await wrapper.get('.history-footer-close').trigger('click')
 
-    // 将同一词限制到 3 位类别，其他包含该词的槽位恢复普通文字。
+    // 将同一词限制到 3 位类别，列表型号与 8 位编号恢复普通文字，详情精确高亮 3 位。
     await updateFilter(wrapper, '[aria-label="完整行位数"]', '3')
     await submitTextQuery(wrapper, '15')
-    expect(getMarkedText(summary)).toEqual(['15'])
-    expect(getMarkedText(summary.get('.ocr-chip-meta'))).toEqual(['15'])
+    expect(getMarkedText(row)).toEqual([])
     await openRecord(wrapper)
     expect(getMarkedText(wrapper.get('.history-original-result'))).toEqual(['15'])
     expect(wrapper.get('.history-read-code mark').text()).toBe('15')
@@ -1324,9 +1329,9 @@ describe('历史列表与只读详情的文字搜索', () => {
     const wrapper = mountPage()
     await flushPromises()
     await submitTextQuery(wrapper, '4226154e')
-    const summary = wrapper.get('.history-ocr-summary')
-    expect(summary.get('.ocr-chip-serial').text()).toBe('4226154E×4')
-    expect(getMarkedText(summary)).toEqual(['4226154E', '4226154E'])
+    const row = wrapper.get('tbody tr')
+    expect(row.get('.history-serial-text').text()).toBe('4226154E×4')
+    expect(getMarkedText(row)).toEqual(['4226154E', '4226154E'])
     await openRecord(wrapper)
     expect(getMarkedText(wrapper.get('.history-original-result'))).toEqual(['4226154E', '4226154E'])
   })
@@ -1354,7 +1359,7 @@ describe('历史列表与只读详情的文字搜索', () => {
     expect(detail.find('b').exists()).toBe(false)
   })
 
-  it('待复核记录仅在摘要的实际文字中高亮，缺失标签与复核区保持普通文字', async () => {
+  it('待复核记录仅在实际文字中高亮，数量角标与复核区保持普通文字', async () => {
     record = {
       ...record,
       needs_review: true,
@@ -1363,14 +1368,10 @@ describe('历史列表与只读详情的文字搜索', () => {
     const wrapper = mountPage()
     await flushPromises()
     await submitTextQuery(wrapper, '2')
-    const summary = wrapper.get('.history-ocr-summary')
-    expect(summary.get('.ocr-chip-main mark').text()).toBe('2')
-    expect(summary.get('.ocr-chip-serial small').text()).toBe('×2')
-    expect(summary.findAll('.ocr-chip-missing').map((chip) => chip.text())).toEqual([
-      '缺3位',
-      '缺2位',
-    ])
-    expect(summary.find('.ocr-chip-missing mark, small mark').exists()).toBe(false)
+    const row = wrapper.get('tbody tr')
+    expect(row.get('.history-model-text mark').text()).toBe('2')
+    expect(row.get('.history-serial-count').text()).toBe('×2')
+    expect(row.find('small mark').exists()).toBe(false)
 
     await openRecord(wrapper)
     expect(getReviewField(wrapper, '8位文字')).toBe(serials[0])
@@ -1672,7 +1673,7 @@ describe('人工频率', () => {
       const wrapper = mountPage()
       await flushPromises()
       await submitTextQuery(wrapper, '154e')
-      expect(wrapper.get('.ocr-chip-serial').text()).toBe('4226154E×2')
+      expect(wrapper.get('.history-serial-text').text()).toBe('4226154E×2')
       await openRecord(wrapper)
 
       // 把命中从第二条移到第一条，编辑输入区只显示草稿。
@@ -1685,8 +1686,8 @@ describe('人工频率', () => {
       await flushPromises()
 
       // 保存后列表与详情显示新命中，灰色原值保留完整文字。
-      expect(wrapper.get('.ocr-chip-serial').text()).toBe('7722154E×2')
-      expect(getMarkedText(wrapper.get('.ocr-chip-serial'))).toEqual(['154E'])
+      expect(wrapper.get('.history-serial-text').text()).toBe('7722154E×2')
+      expect(getMarkedText(wrapper.get('.history-serial-text'))).toEqual(['154E'])
       const grid = wrapper.get('.history-read-serial-grid')
       expect(grid.get('.is-changed mark').text()).toBe('154E')
       expect(grid.findAll('.history-inline-old').map((item) => item.text())).toEqual([
@@ -1702,7 +1703,8 @@ describe('人工频率', () => {
       await setReviewField(wrapper, '8位文字', '', 1)
       await getButton(wrapper, '保存修改').trigger('click')
       await flushPromises()
-      expect(wrapper.find('.ocr-chip-serial').exists()).toBe(false)
+      expect(wrapper.find('.history-serial-text').exists()).toBe(false)
+      expect(wrapper.get('tbody .history-record-serial').text()).toBe('--')
       const cleared = wrapper.get('.history-codes-right')
       expect(cleared.findAll('.history-inline-old').map((item) => item.text())).toEqual([
         '4226152E',
@@ -1749,7 +1751,7 @@ describe('人工频率', () => {
       expect(getMetric(wrapper, '最终频率').text()).toBe('52.125 Hz')
       expect(wrapper.get('.history-final-result').text()).toContain('999')
       expect(wrapper.get('.history-final-result .history-inline-old').text()).toBe('003')
-      expect(wrapper.get('tbody .history-record-summary').text()).toContain('999')
+      expect(wrapper.get('tbody .history-model-cell').attributes('title')).toContain('999')
 
       // 进入编辑后取消丢弃草稿；不作改动点保存不发请求。
       await getButton(wrapper, '编辑').trigger('click')
@@ -1782,7 +1784,8 @@ describe('人工频率', () => {
         reviewed_frequency_hz: null,
       })
       expect(wrapper.get('.history-detail-status').text()).toBe(status)
-      expect(wrapper.get('tbody .history-record-summary').text()).toBe('--')
+      expect(wrapper.get('tbody .history-record-model').text()).toBe('--')
+      expect(wrapper.get('tbody .history-record-serial').text()).toBe('--')
       expect(wrapper.get('.history-final-result .history-read-main').text()).toBe('—')
       expect(
         wrapper.findAll('.history-final-result .history-inline-old').map((item) => item.text()),
@@ -2097,7 +2100,11 @@ describe('历史页模型预审', () => {
     }
     const wrapper = mountPage()
     await flushPromises()
-    expect(wrapper.get('tbody .history-model-summary').text()).toContain('模拟预审')
+    expect(wrapper.get('tbody .history-record-model').text()).toBe('MOCK00001')
+    expect(wrapper.get('tbody .history-record-serial').text()).toBe('--')
+    expect(wrapper.get('tbody .history-model-cell').attributes('title')).toContain('模拟预审')
+    expect(wrapper.get('tbody .history-model-cell').attributes('title')).toContain('BATCH20261016G')
+    expect(wrapper.get('tbody .history-status').text()).toBe('模型已预审')
     await wrapper.get(`[aria-label="查看周期 ${record.cycle_id}"]`).trigger('click')
     await flushPromises()
     expect(getReviewField(wrapper, '>8位文字')).toBe('MOCK00001')
@@ -2156,7 +2163,29 @@ describe('历史页模型预审', () => {
     runtime.value = snapshot
     await flushPromises()
     expect(getReviewField(wrapper, '>8位文字')).toBe('HUMAN00001')
-    expect(wrapper.get('tbody .history-model-summary').text()).toContain('MOCK00002')
+    expect(wrapper.get('tbody .history-record-model').text()).toBe('MOCK00002')
+  })
+
+  it('模型已预审行平时单行展示建议，搜索命中原 OCR 时显示高亮提示且主列不高亮', async () => {
+    record = {
+      ...record,
+      model_review_suggestion: {
+        ...suggestion,
+        items: [
+          { category: 'long', text: 'ACCEPTSEVENTH' },
+          { category: '8', text: '7000007B' },
+        ],
+      },
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.get('tbody .history-record-model').text()).toBe('ACCEPTSEVENTH')
+    expect(wrapper.get('tbody .history-record-serial').text()).toBe('7000007B')
+    expect(wrapper.find('tbody .history-original-hit').exists()).toBe(false)
+
+    await submitTextQuery(wrapper, '2026')
+    expect(wrapper.get('tbody .history-model-cell').find('mark').exists()).toBe(false)
+    expect(wrapper.get('tbody .history-original-hit mark').text()).toBe('2026')
   })
 
   it('批量确认只提交预览版本，汇报混选跳过、换版、失败与待清理', async () => {
@@ -2206,7 +2235,9 @@ describe('历史页模型预审', () => {
     }
     const wrapper = mountPage()
     await flushPromises()
-    expect(wrapper.text()).toContain('预审失败：无可用皮带图')
+    const failedTag = wrapper.findAll('tbody .history-status .el-tag').at(-1)!
+    expect(failedTag.text()).toBe('预审失败')
+    expect(failedTag.attributes('title')).toBe('预审失败：无可用皮带图')
     await wrapper.get('[aria-label="全选当前页待复核记录"] input').setValue(true)
     await getButton(wrapper, '转为已复核').trigger('click')
     await flushPromises()

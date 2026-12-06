@@ -563,12 +563,6 @@ onActivated(() => {
         <ElTableColumn label="DI 通道" min-width="95">
           <template #default="{ row: machine }">{{ machine.di_channel ?? '未配置' }}</template>
         </ElTableColumn>
-        <ElTableColumn label="皮带相机 ROI" min-width="230">
-          <template #default="{ row: machine }">
-            ({{ machine.roi_x }}, {{ machine.roi_y }}) · {{ machine.roi_width }} ×
-            {{ machine.roi_height }} px
-          </template>
-        </ElTableColumn>
         <ElTableColumn label="固定帧率" min-width="115">
           <template #default="{ row: machine }">{{
             machine.capture_fps === null ? '未配置' : `${machine.capture_fps} FPS`

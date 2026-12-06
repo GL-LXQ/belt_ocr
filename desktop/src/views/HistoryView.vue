@@ -24,7 +24,11 @@ import {
   reviewStatus,
 } from '../lib/format'
 import { createHistorySearch } from '../lib/historySearch'
-import { buildRecordSummary, getMachineToneIndex } from '../lib/historySummary'
+import {
+  buildRecordSummary,
+  getMachineToneIndex,
+  type RecordSummaryView,
+} from '../lib/historySummary'
 import { computeCycleDurationSec, splitOcrSlots } from '../lib/ocrSlots'
 import {
   textLengthOptions,
@@ -245,6 +249,59 @@ const evidenceReady = computed(
 )
 
 const pageRecords = computed(() => data.value?.records ?? [])
+
+// 缓存当前页各周期的摘要结果，供型号列与 8 位编号列共用。
+const pageSummaries = computed(() => {
+  const summaries = new Map<string, RecordSummaryView>()
+  for (const item of pageRecords.value) {
+    summaries.set(item.cycle_id, buildRecordSummary(item, textSearch.value))
+  }
+  return summaries
+})
+
+function getRecordSummary(item: CycleRecord): RecordSummaryView {
+  return pageSummaries.value.get(item.cycle_id) ?? buildRecordSummary(item, textSearch.value)
+}
+
+// 模型预审建议尚未人工确认，不在型号和 8 位编号列做原 OCR 搜索词高亮。
+function getCellSegments(text: string, category: 'long' | '8', highlightSearch: boolean) {
+  return highlightSearch ? textSearch.value.splitText(text, category) : [{ text, matched: false }]
+}
+
+// 统一收口列表状态标签的文案、配色与悬停说明。
+function getStatusTag(item: CycleRecord): {
+  label: string
+  type: 'primary' | 'success' | 'warning' | 'danger'
+  title?: string
+} {
+  const status = reviewStatus(item)
+  if (status === 'pending' && item.model_review_suggestion) {
+    return {
+      label: reviewLabels.model_reviewed,
+      type: 'primary',
+      title:
+        item.model_review_suggestion.model_id === 'mock'
+          ? '模拟预审建议，待人工确认'
+          : '模型预审建议，待人工确认',
+    }
+  }
+  if (status === 'pending' && item.model_review_error) {
+    return {
+      label: '预审失败',
+      type: 'danger',
+      title: `预审失败：${item.model_review_error}`,
+    }
+  }
+  if (status === 'normal') return { label: reviewLabels.normal, type: 'success' }
+  if (status === 'pending') {
+    return {
+      label: reviewLabels.pending,
+      type: 'warning',
+      title: item.review_reason || undefined,
+    }
+  }
+  return { label: reviewLabels.reviewed, type: 'primary' }
+}
 const selectedPageIds = ref<string[]>([])
 const selectableRecords = computed(() =>
   pageRecords.value.filter((item) => reviewStatus(item) === 'pending'),
@@ -1352,7 +1409,7 @@ async function copyOcrText() {
 
             <ElTableColumn
               label="时间"
-              min-width="156"
+              min-width="180"
               show-overflow-tooltip
               class-name="history-time"
             >
@@ -1361,74 +1418,34 @@ async function copyOcrText() {
               </template>
             </ElTableColumn>
 
-            <ElTableColumn label="OCR 结果摘要" min-width="340" class-name="history-record-summary">
+            <ElTableColumn label=">8位" min-width="200" class-name="history-record-model">
               <template #default="{ row: item }">
-                <div
-                  v-for="summary in [buildRecordSummary(item, textSearch)]"
-                  :key="item.cycle_id"
-                  class="history-ocr-summary"
-                  :title="summary.tooltip"
-                >
-                  <span v-if="summary.mode === 'empty'" class="history-ocr-empty">--</span>
-                  <HistorySearchText
-                    v-else-if="summary.mode === 'plain'"
-                    class="history-ocr-plain"
-                    :segments="summary.plainSegments"
-                  />
-                  <template v-else>
+                <template v-for="summary in [getRecordSummary(item)]" :key="item.cycle_id">
+                  <div class="history-model-cell" :title="summary.tooltip">
+                    <span v-if="summary.mode === 'empty'" class="history-ocr-empty">--</span>
                     <HistorySearchText
-                      v-if="summary.longText"
-                      class="ocr-chip-main mono"
-                      :segments="textSearch.splitText(summary.longText, 'long')"
+                      v-else-if="summary.mode === 'plain'"
+                      class="history-ocr-plain"
+                      :segments="summary.plainSegments"
                     />
-                    <span v-if="summary.code3" class="ocr-chip-meta mono">
-                      <small>3位</small>
-                      <HistorySearchText :segments="textSearch.splitText(summary.code3, '3')" />
-                    </span>
-                    <span v-if="summary.code2" class="ocr-chip-meta mono">
-                      <small>2位</small>
-                      <HistorySearchText :segments="textSearch.splitText(summary.code2, '2')" />
-                    </span>
-                    <span v-if="summary.serials.length" class="ocr-chip-serial mono">
-                      <HistorySearchText
-                        :segments="textSearch.splitText(summary.displaySerial, '8')"
-                      />
-                      <small v-if="summary.serials.length > 1">×{{ summary.serials.length }}</small>
-                    </span>
-                    <span
-                      v-for="missing in summary.missingLabels"
-                      :key="missing"
-                      class="ocr-chip-missing"
-                    >
-                      {{ missing }}
-                    </span>
-                  </template>
-                </div>
-                <div v-if="item.model_review_suggestion" class="history-model-summary">
-                  <strong>{{
-                    item.model_review_suggestion.model_id === 'mock' ? '模拟预审' : '模型预审'
-                  }}</strong>
-                  <span
-                    class="mono"
-                    :title="
-                      item.model_review_suggestion.items
-                        .map((entry: ReviewItem) => entry.text)
-                        .join('、')
-                    "
-                    >{{
-                      item.model_review_suggestion.items
-                        .map((entry: ReviewItem) => entry.text)
-                        .join('、')
-                    }}</span
+                    <HistorySearchText
+                      v-else-if="summary.longText"
+                      class="history-model-text mono"
+                      :segments="getCellSegments(summary.longText, 'long', summary.highlightSearch)"
+                    />
+                    <span v-else class="history-ocr-empty">--</span>
+                  </div>
+                  <div
+                    v-if="summary.originalSearchHit"
+                    class="history-original-hit"
+                    :title="summary.originalSearchHit.tooltip"
                   >
-                </div>
-                <div
-                  v-else-if="item.model_review_error"
-                  class="history-model-summary is-error"
-                  :title="item.model_review_error"
-                >
-                  预审失败：{{ item.model_review_error }}
-                </div>
+                    原 OCR 命中：<HistorySearchText
+                      class="mono"
+                      :segments="summary.originalSearchHit.segments"
+                    />
+                  </div>
+                </template>
                 <div
                   v-if="applied.include_backup_text && !stale && item.matched_backup_lines?.length"
                   class="history-backup-hit"
@@ -1436,6 +1453,26 @@ async function copyOcrText() {
                 >
                   备用字命中：{{ item.matched_backup_lines.join('、') }}
                 </div>
+              </template>
+            </ElTableColumn>
+
+            <ElTableColumn label="8位" min-width="136" class-name="history-record-serial">
+              <template #default="{ row: item }">
+                <template v-for="summary in [getRecordSummary(item)]" :key="item.cycle_id">
+                  <span
+                    v-if="summary.mode === 'slots' && summary.serials.length"
+                    class="history-serial-text mono"
+                    :title="summary.serials.join('\n')"
+                  >
+                    <HistorySearchText
+                      :segments="getCellSegments(summary.displaySerial, '8', summary.highlightSearch)"
+                    />
+                    <small v-if="summary.serials.length > 1" class="history-serial-count"
+                      >×{{ summary.serials.length }}</small
+                    >
+                  </span>
+                  <span v-else class="history-ocr-empty">--</span>
+                </template>
               </template>
             </ElTableColumn>
 
@@ -1453,26 +1490,17 @@ async function copyOcrText() {
               </template>
             </ElTableColumn>
 
-            <ElTableColumn label="状态" min-width="104" align="center" class-name="history-status">
+            <ElTableColumn label="状态" min-width="108" align="center" class-name="history-status">
               <template #default="{ row: item }">
                 <ElTag
+                  v-for="statusTag in [getStatusTag(item)]"
+                  :key="item.cycle_id"
                   disable-transitions
-                  :type="
-                    item.model_review_suggestion
-                      ? 'primary'
-                      : reviewStatus(item) === 'normal'
-                        ? 'success'
-                        : reviewStatus(item) === 'pending'
-                          ? 'warning'
-                          : 'primary'
-                  "
+                  :type="statusTag.type"
                   effect="light"
+                  :title="statusTag.title"
                 >
-                  {{
-                    reviewLabels[
-                      item.model_review_suggestion ? 'model_reviewed' : reviewStatus(item)
-                    ]
-                  }}
+                  {{ statusTag.label }}
                 </ElTag>
               </template>
             </ElTableColumn>
@@ -1645,25 +1673,23 @@ async function copyOcrText() {
           >
             <div class="history-telemetry-row">
               <div class="history-telemetry-left">
-                <div class="history-detail-metric">
-                  <span class="sr-only">机器编号</span>
-                  <strong class="history-telemetry-machine">{{ record.machine_name }}</strong>
+                <div class="history-telemetry-title">
+                  <div class="history-detail-metric">
+                    <span class="sr-only">机器编号</span>
+                    <strong class="history-telemetry-machine">{{ record.machine_name }}</strong>
+                  </div>
+                  <ElTag
+                    v-for="statusTag in [getStatusTag(record)]"
+                    :key="record.cycle_id"
+                    disable-transitions
+                    class="history-detail-status"
+                    :type="statusTag.type"
+                    effect="light"
+                    :title="statusTag.title"
+                  >
+                    {{ statusTag.label }}
+                  </ElTag>
                 </div>
-                <ElTag
-                  disable-transitions
-                  class="history-detail-status"
-                  :type="
-                    reviewStatus(record) === 'normal'
-                      ? 'success'
-                      : reviewStatus(record) === 'pending'
-                        ? 'warning'
-                        : 'primary'
-                  "
-                  effect="light"
-                >
-                  {{ reviewLabels[reviewStatus(record)] }}
-                </ElTag>
-                <span class="history-strip-sep" aria-hidden="true" />
                 <div class="history-telemetry-times mono">
                   <div class="history-detail-metric">
                     <span class="sr-only">开始时间</span>
@@ -1828,18 +1854,28 @@ async function copyOcrText() {
             v-if="pending && draft?.modelRevision"
             class="history-original-ocr"
             aria-label="原 OCR 对照"
+            :title="formatCategorizedLines(record.recognized_lines, record.recognized_items)"
           >
-            <span>{{ draft.modelId === 'mock' ? '模拟预审' : '模型预审' }} · 原 OCR 对照</span>
-            <pre class="mono">{{
-              formatCategorizedLines(record.recognized_lines, record.recognized_items)
-            }}</pre>
+            <span class="history-original-ocr-badge">{{
+              draft.modelId === 'mock' ? '模拟预审' : '模型预审'
+            }}</span>
+            <span class="history-original-ocr-label">原 OCR</span>
+            <span class="history-original-ocr-value mono">{{
+              formatCategorizedLines(record.recognized_lines, record.recognized_items).replace(
+                /\n+/g,
+                ' · ',
+              )
+            }}</span>
           </section>
-          <ElAlert
+          <section
             v-if="pending && record.model_review_error"
-            type="warning"
-            :closable="false"
+            class="history-model-error-strip"
+            role="alert"
             :title="`预审失败：${record.model_review_error}`"
-          />
+          >
+            <ElIcon :size="15" aria-hidden="true"><WarningFilled /></ElIcon>
+            <span>预审失败：{{ record.model_review_error }}</span>
+          </section>
 
           <!-- 3. 醒目警告通栏：待复核时高辨识度呈现复核原因。 -->
           <section
@@ -2554,7 +2590,7 @@ async function copyOcrText() {
     <ElDialog
       v-model="batchVisible"
       :title="batchResult ? '批量复核结果' : '确认批量转为已复核？'"
-      width="min(600px, calc(100vw - 40px))"
+      width="min(500px, calc(100vw - 40px))"
       append-to-body
       align-center
       :close-on-click-modal="!batchSaving"
@@ -2562,26 +2598,53 @@ async function copyOcrText() {
       :show-close="!batchSaving"
       class="history-review-confirmation"
     >
-      <p v-if="batchPreview.loading.value" role="status">正在核对预审建议和证据图…</p>
-      <p v-else-if="batchPreview.error.value" role="alert">{{ batchPreview.error.value }}</p>
-      <p v-if="batchError" role="alert">{{ batchError }}</p>
+      <p v-if="batchPreview.loading.value" class="batch-review-status" role="status">
+        正在核对预审建议和证据图…
+      </p>
+      <ElAlert
+        v-else-if="batchPreview.error.value"
+        type="error"
+        :closable="false"
+        show-icon
+        :title="batchPreview.error.value"
+        role="alert"
+      />
+      <ElAlert
+        v-if="batchError"
+        type="error"
+        :closable="false"
+        show-icon
+        class="batch-review-alert"
+        :title="batchError"
+        role="alert"
+      />
       <template v-if="batchResult">
-        <p role="status">
+        <div class="batch-review-summary" role="status">
           成功 {{ batchSummary.succeeded }} 条，跳过 {{ batchSummary.skipped.length }} 条，失败
           {{ batchSummary.failed.length }} 条，实际删除 {{ batchSummary.deleted }} 张。
-        </p>
-        <p v-if="batchSummary.waiting.length">
+        </div>
+        <p v-if="batchSummary.waiting.length" class="batch-review-subnote">
           已结案，清理待重试 {{ batchSummary.waiting.length }} 条。
         </p>
-        <ul class="batch-review-issues">
+        <ul
+          v-if="
+            batchSummary.skipped.length ||
+            batchSummary.failed.length ||
+            batchSummary.waiting.length
+          "
+          class="batch-review-issues"
+        >
           <li v-for="entry in batchSummary.skipped" :key="entry.cycle_id">
-            {{ entry.cycle_id }} · 跳过：{{ entry.reason }}
+            <span class="mono">{{ entry.cycle_id }}</span>
+            <span>跳过：{{ entry.reason }}</span>
           </li>
           <li v-for="entry in batchSummary.failed" :key="entry.cycle_id">
-            {{ entry.cycle_id }} · 失败：{{ entry.reason }}
+            <span class="mono">{{ entry.cycle_id }}</span>
+            <span>失败：{{ entry.reason }}</span>
           </li>
           <li v-for="entry in batchSummary.waiting" :key="entry.cycle_id">
-            {{ entry.cycle_id }} · 已结案，清理待重试（{{ entry.cleanup_failed_count ?? 0 }} 张）
+            <span class="mono">{{ entry.cycle_id }}</span>
+            <span>已结案，清理待重试（{{ entry.cleanup_failed_count ?? 0 }} 张）</span>
           </li>
         </ul>
       </template>
@@ -2604,19 +2667,24 @@ async function copyOcrText() {
             ><strong>{{ batchPreview.data.value.delete_count }}<small>张</small></strong>
           </div>
         </div>
-        <p v-if="batchMock">模拟预审文字确认后将写入正式复核结果。</p>
-        <p>
+        <div class="batch-review-summary">
           缺少实际 8 位文字 {{ batchPreview.data.value.missing_eight_count }} 条，频率将留空
           {{ batchPreview.data.value.missing_frequency_count }} 条。
+        </div>
+        <p v-if="batchMock" class="batch-review-note">
+          模拟预审文字确认后将写入正式复核结果。
         </p>
-        <p v-if="batchPreview.data.value.skipped.length">
-          跳过 {{ batchPreview.data.value.skipped.length }} 条。
-        </p>
-        <ul v-if="batchPreview.data.value.skipped.length" class="batch-review-issues">
-          <li v-for="entry in batchPreview.data.value.skipped" :key="entry.cycle_id">
-            {{ entry.cycle_id }} · {{ entry.reason }}
-          </li>
-        </ul>
+        <template v-if="batchPreview.data.value.skipped.length">
+          <p class="batch-review-section-title">
+            跳过 {{ batchPreview.data.value.skipped.length }} 条
+          </p>
+          <ul class="batch-review-issues">
+            <li v-for="entry in batchPreview.data.value.skipped" :key="entry.cycle_id">
+              <span class="mono">{{ entry.cycle_id }}</span>
+              <span>{{ entry.reason }}</span>
+            </li>
+          </ul>
+        </template>
       </template>
       <template #footer>
         <ElButton :disabled="batchSaving" @click="batchVisible = false">{{
@@ -2667,6 +2735,7 @@ async function copyOcrText() {
 
 .history-results :deep(.history-row-number .cell),
 .history-results :deep(.history-time .cell),
+.history-results :deep(.history-record-serial .cell),
 .history-results :deep(.history-frequency .cell) {
   font-variant-numeric: tabular-nums;
 }
@@ -2730,55 +2799,98 @@ async function copyOcrText() {
   font-weight: 500;
 }
 
-/* 结构化 OCR 单行摘要，对齐实时监控四段位视觉语言。 */
-.history-results :deep(.history-record-summary .cell) {
+/* 型号与 8 位编号拆列单行展示，保持全表齐平。 */
+.history-results :deep(.history-record-model .cell),
+.history-results :deep(.history-record-serial .cell) {
   overflow: hidden;
 }
 
-.history-ocr-summary {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.history-model-cell {
   min-width: 0;
   overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.history-model-summary {
-  display: flex;
-  gap: 6px;
-  color: var(--el-color-primary-dark-2);
-  font-size: 12px;
-  line-height: 16px;
+.history-model-text {
+  color: var(--el-text-color-primary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.history-serial-text {
+  display: inline-flex;
+  align-items: baseline;
+  max-width: 100%;
   overflow: hidden;
   white-space: nowrap;
-  text-overflow: ellipsis;
+  color: var(--el-text-color-regular);
+  font-size: 13px;
 }
 
-.history-model-summary strong {
+.history-serial-count {
+  margin-left: 4px;
+  color: var(--el-text-color-secondary);
+  font-size: 11px;
   flex: none;
 }
 
-.history-model-summary .mono {
+.history-original-hit {
   overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.history-model-summary.is-error {
-  display: block;
-  color: var(--el-color-warning-dark-2);
-}
-
-.history-original-ocr {
-  padding: 8px 16px;
   color: var(--el-text-color-secondary);
-  font-size: 12px;
+  font-size: 11.5px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.history-original-ocr pre {
-  margin: 4px 0 0;
-  white-space: pre-wrap;
+/* 模型预审原 OCR 对照与失败提示条，与弹窗其余通栏保持 24px 统一边距。 */
+.history-original-ocr {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 24px;
+  background: var(--el-color-primary-light-9);
+  border-bottom: 1px solid var(--el-color-primary-light-8);
+  box-shadow: inset 3px 0 0 var(--el-color-primary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.history-original-ocr-badge {
+  flex: none;
+  color: var(--el-color-primary-dark-2);
+  font-weight: 600;
+}
+
+.history-original-ocr-label {
+  flex: none;
+  color: var(--el-text-color-secondary);
+}
+
+.history-original-ocr-value {
+  min-width: 0;
+  color: var(--el-text-color-regular);
   overflow-wrap: anywhere;
+}
+
+.history-model-error-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 24px;
+  background: var(--el-color-danger-light-9);
+  border-bottom: 1px solid var(--el-color-danger-light-7);
+  box-shadow: inset 3px 0 0 var(--el-color-danger);
+  color: var(--el-color-danger-dark-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.history-model-error-strip .el-icon {
+  flex: none;
+  color: var(--el-color-danger);
 }
 
 .history-backup-hit {
@@ -2805,65 +2917,7 @@ async function copyOcrText() {
 }
 
 .history-ocr-plain {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   color: var(--el-text-color-primary);
-}
-
-.ocr-chip-main {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--el-text-color-primary);
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.ocr-chip-meta,
-.ocr-chip-serial,
-.ocr-chip-missing {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  flex: none;
-  height: 20px;
-  padding: 0 6px;
-  border-radius: 5px;
-  font-size: 11.5px;
-  line-height: 1;
-}
-
-.ocr-chip-meta {
-  color: var(--mist-slot-tag-text);
-  background: var(--mist-slot-tag-bg);
-  border: 1px solid var(--mist-slot-tag-border);
-}
-
-.ocr-chip-meta small {
-  color: var(--el-text-color-secondary);
-  font-size: 10px;
-}
-
-.ocr-chip-serial {
-  color: var(--el-text-color-regular);
-  background: var(--mist-surface-subtle);
-  border: 1px solid var(--mist-border-soft);
-}
-
-.ocr-chip-serial small {
-  margin-left: 2px;
-  color: var(--el-color-primary);
-  font-size: 10.5px;
-  font-weight: 600;
-}
-
-.ocr-chip-missing {
-  color: var(--el-color-warning-dark-2);
-  background: var(--el-color-warning-light-9);
-  border: 1px solid var(--el-color-warning-light-7);
-  font-weight: 500;
 }
 
 .history-results :deep(.history-frequency .cell) {
@@ -2910,16 +2964,16 @@ async function copyOcrText() {
   font-weight: 500;
 }
 
-/* 方案 B 精修弹窗：顶部纯黑暗房无缝贯通，中栏全宽抬头与醒目警告，下方左三右二对称矩阵。 */
+/* 周期详情弹窗：880px 紧凑宽度、自适应高度，顶部暗房与下方矩阵尽量一屏看全。 */
 :global(.el-dialog.history-record-dialog) {
-  width: min(1080px, calc(100vw - 40px));
-  height: min(760px, 90dvh);
-  max-height: 90dvh;
+  width: min(880px, calc(100vw - 40px));
+  height: auto;
+  max-height: min(820px, 90dvh);
   display: flex;
   flex-direction: column;
   gap: 0;
   padding: 0;
-  border-radius: 16px;
+  border-radius: 14px;
   overflow: hidden;
 }
 
@@ -2953,6 +3007,14 @@ async function copyOcrText() {
   flex-direction: column;
   gap: 0;
   overflow-y: auto;
+}
+
+.history-detail-scroll :deep(.evidence-darkroom-stage) {
+  min-height: 248px;
+}
+
+.history-detail-scroll :deep(.evidence-detail-viewer .evidence-detail-canvas) {
+  height: 264px;
 }
 
 .history-detail-scroll > * {
@@ -3012,11 +3074,11 @@ async function copyOcrText() {
   color: var(--el-color-white);
 }
 
-/* 中段通栏仪器抬头条。 */
+/* 中段通栏仪器抬头条：左侧上下主次排列避免折行，右侧居中对齐频率区。 */
 .history-telemetry-strip {
   display: flex;
   flex-direction: column;
-  padding: 8px 24px;
+  padding: 10px 24px;
   background: var(--mist-surface-subtle);
   border-bottom: 1px solid var(--mist-border-soft);
 }
@@ -3025,22 +3087,31 @@ async function copyOcrText() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px 14px;
-  min-height: 36px;
+  gap: 10px 16px;
   flex-wrap: wrap;
 }
 
-.history-telemetry-left,
+.history-telemetry-left {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.history-telemetry-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .history-telemetry-right {
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
-  flex-wrap: wrap;
-}
-
-.history-telemetry-right {
   margin-left: auto;
+  flex-wrap: wrap;
 }
 
 .history-telemetry-machine {
@@ -3068,7 +3139,8 @@ async function copyOcrText() {
   align-items: center;
   gap: 6px;
   color: var(--el-text-color-secondary);
-  font-size: 12.5px;
+  font-size: 12px;
+  line-height: 1.3;
   flex-wrap: wrap;
 }
 
@@ -3291,35 +3363,35 @@ async function copyOcrText() {
 
 /* 下方对称「左三单值 · 右双列 8 位」字符矩阵。 */
 .history-codes-section {
-  padding: 20px 24px 16px;
+  padding: 16px 24px 12px;
   background: var(--mist-surface);
 }
 
 .history-review-editor {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .history-codes-grid {
   display: grid;
-  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   align-items: start;
 }
 
 .history-codes-left {
-  padding-right: 26px;
+  padding-right: 20px;
   border-right: 1px solid var(--mist-border-soft);
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: 9px;
 }
 
 .history-codes-right {
-  padding-left: 26px;
+  padding-left: 20px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
 }
 
 .history-slot-line {
@@ -3684,7 +3756,7 @@ async function copyOcrText() {
   justify-content: flex-start;
   gap: 10px;
   margin: 0;
-  padding: 10px 22px;
+  padding: 10px 24px;
   background: var(--mist-surface-subtle);
   border-top: 1px solid var(--mist-border-soft);
 }
@@ -3872,11 +3944,74 @@ async function copyOcrText() {
   object-fit: contain;
 }
 
+.batch-review-status {
+  margin: 0;
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+}
+
+.batch-review-alert {
+  margin-top: 10px;
+}
+
+.batch-review-summary {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--el-fill-color-light);
+  border: 1px solid var(--mist-border-soft);
+  color: var(--el-text-color-regular);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.batch-review-note {
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary-dark-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.batch-review-subnote,
+.batch-review-section-title {
+  margin: 12px 0 6px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
 .batch-review-issues {
+  margin: 6px 0 0;
+  padding: 4px 12px;
   max-height: 160px;
-  padding-left: 20px;
+  list-style: none;
   overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--mist-border-soft);
+  background: var(--mist-surface-subtle);
+  font-size: 12px;
+  line-height: 1.5;
   overflow-wrap: anywhere;
+}
+
+.batch-review-issues li {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 0;
+  color: var(--el-text-color-regular);
+}
+
+.batch-review-issues li + li {
+  border-top: 1px solid var(--mist-border-soft);
+}
+
+.batch-review-issues .mono {
+  color: var(--el-text-color-secondary);
+  flex: none;
 }
 
 .review-confirm-frequency {
@@ -3942,7 +4077,7 @@ async function copyOcrText() {
 }
 
 /* 窄窗口下左三右二矩阵自然收拢为单列。 */
-@media (max-width: 860px) {
+@media (max-width: 780px) {
   .history-codes-grid {
     grid-template-columns: minmax(0, 1fr);
     gap: 16px;

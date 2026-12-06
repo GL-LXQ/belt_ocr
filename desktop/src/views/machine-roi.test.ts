@@ -114,10 +114,10 @@ afterEach(() => {
 })
 
 describe('单机识别区域', () => {
-  it('列表显示各机区域，编辑保留独立草稿且不读取新建默认值', async () => {
+  it('列表隐藏皮带相机 ROI 列，编辑保留各机独立草稿且不读取新建默认值', async () => {
     await openPage()
-    expect(wrapper!.text()).toContain('1280 × 192 px')
-    expect(wrapper!.text()).toContain('640 × 400 px')
+    expect(wrapper!.findAll('th').map((column) => column.text())).not.toContain('皮带相机 ROI')
+    expect(wrapper!.text()).not.toContain('1280 × 192 px')
     await wrapper!.get('[aria-label="编辑 甲机"]').trigger('click')
     await wrapper!.get('#machine-roi_width').setValue('1000')
     await wrapper!.get('#machine-motion_roi_top').setValue('500')

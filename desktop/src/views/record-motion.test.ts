@@ -61,7 +61,7 @@ const cases = [
     filter: '[aria-label="搜索识别文字"]',
     value: 'NEWQUERY',
     panel: '.history-results',
-    row: 'tbody .history-record-summary',
+    row: 'tbody .history-record-model',
     open: '[aria-label="查看周期 session-31"]',
     copy: '[aria-label="复制周期编号"]',
   },
