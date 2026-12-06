@@ -4,27 +4,58 @@ import asyncio
 from collections import OrderedDict
 from collections.abc import Callable
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
 import logging
 from pathlib import Path
 import sqlite3
 import threading
+from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from src.logging_config import summarize_log_reason
 from src.async_utils import run_blocking_operation
-from src.config_util import load_config
+from src.config_util import ModelReviewSettings, load_config
 from src.database import Database
 from src.debug.belt_camera import BeltCameraDebug
 from src.debug.frequency_camera import FrequencyCameraDebug
-from src.exceptions import ConflictError, HardwareOwnershipError, OcrAbortedError, OcrProcessError
+from src.exceptions import AppError, ConflictError, HardwareOwnershipError, ModelReviewCleanupError
+from src.exceptions import OcrAbortedError, OcrProcessError
 from src.runtime.hardware_lock import HardwareOwnershipLock
 from src.runtime.system_runtime import SystemRuntime
 from src.result import Result
 from src.service.gpu_memory_service import GpuMemoryPeakMonitor
 
+if TYPE_CHECKING:
+    from src.service.model_review_service import ModelReviewService
+
 
 logger = logging.getLogger(__name__)
 timing_logger = logging.getLogger("cycle.timing")
+MODEL_REVIEW_POLL_SECONDS = 10
+MODEL_REVIEW_BLOCKERS = {
+    "running": ("model_review_active", "大模型复核正在进行中。"),
+    "stopping": ("model_review_stopping", "大模型复核正在停止，请等待资源释放。"),
+    "cleanup_failed": ("model_review_cleanup_failed", "大模型复核资源清理失败，请退出后端。"),
+}
+
+
+def get_model_review_window_end(settings: ModelReviewSettings, now: datetime) -> datetime | None:
+    """按本地时刻计算正在开放的自动预审窗口结束时间。"""
+    if not settings.auto_enabled:
+        return None
+
+    start = time.fromisoformat(settings.start_time)
+    end = time.fromisoformat(settings.end_time)
+    local_time = now.time()
+    end_date = now.date()
+    if start < end:
+        if not start <= local_time < end:
+            return None
+    elif local_time >= start:
+        end_date += timedelta(days=1)
+    elif local_time >= end:
+        return None
+    return datetime.combine(end_date, end, now.tzinfo)
 
 
 def summarize_failure(error: Exception) -> str:
@@ -99,6 +130,21 @@ class RuntimeHost:
         self.runtime = None
         self.task: asyncio.Task | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
+
+        # 模型任务和自动调度只由 API 事件循环管理。
+        self.model_review_service: ModelReviewService | None = None
+        self.model_review_task: asyncio.Task | None = None
+        self.model_review_scheduler: asyncio.Task | None = None
+        self.model_review_cancel = threading.Event()
+        self.model_review_settings = ModelReviewSettings()
+        self.model_review_schedule_changed = asyncio.Event()
+        self.model_review_deadline: asyncio.TimerHandle | None = None
+        self.model_review_paused_until: datetime | None = None
+        self.model_review_revision = 0
+        self.model_review = {
+            "job_id": None, "status": "idle", "source": None, "total": 0, "processed": 0,
+            "succeeded": 0, "failed": 0, "skipped": 0, "error": "",
+        }
 
         # 初始化展示状态，这些字段只在 API 事件循环中修改。
         self.status = "stopped"
@@ -219,6 +265,9 @@ class RuntimeHost:
             "sequence": self.sequence,
             "abnormal_events_revision": self.abnormal_events_revision,
             "abnormal_events_latest_id": self.abnormal_events_latest_id,
+            "model_review": self.model_review,
+            "model_review_settings": self.model_review_settings.model_dump(),
+            "model_review_revision": self.model_review_revision,
             "machines": self.machine_states,
             "cycles": self.cycles,
         })
@@ -345,6 +394,10 @@ class RuntimeHost:
         """
         # 等手头的设备操作结束后，再检查能否启动。
         async with self.command_lock:
+            if self.model_review["status"] != "idle":
+                blocker, message = MODEL_REVIEW_BLOCKERS[self.model_review["status"]]
+                return self.runtime_conflict(blocker, message)
+
             # 接管调试设备时可能收到应用退出请求，等待后再确认能否开始。
             if not self.closing and not self.is_active:
                 await self.close_camera_previews()
@@ -382,6 +435,162 @@ class RuntimeHost:
             self.task = asyncio.create_task(self.run_monitoring(), name="beltvision-monitoring")
             self.task.add_done_callback(self.recover_cancelled_start)
             return Result.ok(self.snapshot())
+
+    def runtime_conflict(self, blocker: str, message: str) -> Result:
+        """返回可供界面分辨的启停阻塞原因和完整状态。"""
+        return Result.error(message, {"blocker": blocker, "snapshot": self.snapshot()})
+
+    def start_model_review_scheduler(self, service: "ModelReviewService", settings: ModelReviewSettings) -> None:
+        """登记共享预审服务和初始时段，并启动轻量自动扫描。"""
+        self.model_review_service = service
+        self.model_review_settings = settings
+        self.model_review_scheduler = asyncio.create_task(
+            self.run_model_review_schedule(), name="beltvision-model-review-schedule",
+        )
+
+    def apply_model_review_settings(self, settings: ModelReviewSettings) -> None:
+        """让已保存的配置立即生效，在途自动预审同步调整截止时间。"""
+        if settings == self.model_review_settings:
+            return
+        self.model_review_settings = settings
+        self.model_review_paused_until = None
+        self.model_review_schedule_changed.set()
+        if self.model_review["status"] == "running" and self.model_review["source"] == "automatic":
+            self.schedule_model_review_deadline()
+        self.publish_snapshot()
+
+    def schedule_model_review_deadline(self) -> None:
+        """替换自动任务的截止计时，离开允许时段时立即停止在途调用。"""
+        if self.model_review_deadline is not None:
+            self.model_review_deadline.cancel()
+        now = datetime.now()
+        window_end = get_model_review_window_end(self.model_review_settings, now)
+        if window_end is None:
+            self.request_model_review_stop()
+            return
+        seconds_left = max(0, window_end.timestamp() - now.timestamp())
+        self.model_review_deadline = asyncio.get_running_loop().call_later(
+            seconds_left, self.request_model_review_stop,
+        )
+
+    async def run_model_review_schedule(self) -> None:
+        """在允许时段内扫描候选，并通过与手动预审相同的命令入口启动。"""
+        while not self.closing:
+            now = datetime.now()
+            window_end = get_model_review_window_end(self.model_review_settings, now)
+            if window_end is None and self.model_review["source"] == "automatic":
+                self.request_model_review_stop()
+            if (window_end is not None and not self.is_active and self.model_review["status"] == "idle"
+                    and (self.model_review_paused_until is None or now >= self.model_review_paused_until)):
+                try:
+                    cycle_ids = await run_blocking_operation(
+                        self.model_review_service.list_candidates, self.application_exit_requested,
+                    )
+                except (AppError, OSError, sqlite3.Error):
+                    logger.exception("扫描自动预审候选失败")
+                else:
+                    if cycle_ids:
+                        await self.start_model_review(cycle_ids, automatic=True)
+
+            try:
+                await asyncio.wait_for(self.model_review_schedule_changed.wait(), MODEL_REVIEW_POLL_SECONDS)
+            except TimeoutError:
+                pass
+            self.model_review_schedule_changed.clear()
+
+    async def start_model_review(self, cycle_ids: list[str], *, automatic: bool = False) -> Result:
+        """登记唯一模型预审任务，监测占用资源时返回冲突。"""
+        async with self.command_lock:
+            if self.closing:
+                return self.runtime_conflict("closing", "后端正在退出。")
+            if self.is_active:
+                if self.cleanup_failed:
+                    return self.runtime_conflict("monitoring_cleanup_failed", "监测清理失败，请退出后端。")
+                if self.status == "stopping":
+                    return self.runtime_conflict("monitoring_stopping", "监测正在停止，请等待资源释放。")
+                return self.runtime_conflict("monitoring_active", "监测正在进行中。")
+            if self.model_review["status"] != "idle":
+                blocker, message = MODEL_REVIEW_BLOCKERS[self.model_review["status"]]
+                return self.runtime_conflict(blocker, message)
+            if automatic:
+                now = datetime.now()
+                if (get_model_review_window_end(self.model_review_settings, now) is None
+                        or (self.model_review_paused_until is not None and now < self.model_review_paused_until)):
+                    return Result.error("当前自动预审时段已结束或暂停。")
+
+            # 先登记任务状态，再让后台开始调用适配器。
+            self.model_review_cancel.clear()
+            self.model_review.update(
+                job_id=uuid4().hex, status="running", source="automatic" if automatic else "manual",
+                total=len(cycle_ids), processed=0, succeeded=0, failed=0, skipped=0, error="",
+            )
+            self.model_review_task = asyncio.create_task(
+                self.run_model_review(cycle_ids), name="beltvision-model-review",
+            )
+            self.model_review_task.add_done_callback(self.finish_model_review)
+            if automatic:
+                self.schedule_model_review_deadline()
+            self.publish_snapshot()
+            return Result.ok(self.snapshot())
+
+    async def run_model_review(self, cycle_ids: list[str]) -> None:
+        """串行处理已登记任务，根据实际写回刷新计数和记录版本。"""
+        automatic = self.model_review["source"] == "automatic"
+        for cycle_id in cycle_ids:
+            if self.model_review_cancel.is_set():
+                return
+            if automatic and get_model_review_window_end(self.model_review_settings, datetime.now()) is None:
+                return
+            outcome = await self.model_review_service.review_cycle(
+                cycle_id, self.model_review_cancel, automatic=automatic,
+            )
+            if outcome == "cancelled":
+                return
+            self.model_review["processed"] += 1
+            self.model_review[outcome] += 1
+            if outcome != "skipped":
+                self.model_review_revision += 1
+            self.publish_snapshot()
+
+    def request_model_review_stop(self) -> None:
+        """发出一次取消请求，继续保留任务占用直至实际退出。"""
+        if self.model_review["status"] != "running":
+            return
+        self.model_review_cancel.set()
+        self.model_review["status"] = "stopping"
+        self.model_review_task.cancel()
+        self.publish_snapshot()
+
+    async def stop_model_review(self, job_id: str) -> Result:
+        """受理指定任务的操作员停止请求，暂停本窗口内的自动触发。"""
+        async with self.command_lock:
+            if job_id != self.model_review["job_id"]:
+                return Result.error("该大模型复核任务已变更，请重新确认。", self.snapshot())
+            if self.model_review["status"] == "running":
+                self.model_review_paused_until = get_model_review_window_end(self.model_review_settings, datetime.now())
+                self.request_model_review_stop()
+            return Result.ok(self.snapshot())
+
+    def finish_model_review(self, task: asyncio.Task) -> None:
+        """仅在后台任务真实退出后发布终态。"""
+        if self.model_review_deadline is not None:
+            self.model_review_deadline.cancel()
+            self.model_review_deadline = None
+        error = task.exception() if not task.cancelled() else None
+        self.model_review_task = None
+        self.model_review["status"] = "cleanup_failed" if isinstance(error, ModelReviewCleanupError) else "idle"
+        if error is not None:
+            self.model_review["error"] = summarize_failure(error)
+            logger.error("大模型复核任务结束时发生错误", exc_info=error)
+        if task.cancelled():
+            # 取消等待时可能已有短事务提交，终态触发当前历史页回读。
+            self.model_review_revision += 1
+        self.publish_snapshot()
+
+    def publish_model_review_change(self) -> None:
+        """通知历史页重新读取已经结案的批量记录。"""
+        self.model_review_revision += 1
+        self.publish_snapshot()
 
     def recover_cancelled_start(self, task: asyncio.Task) -> None:
         """清理首次运行前即被取消的启动任务。
@@ -1046,22 +1255,28 @@ class RuntimeHost:
         self.closing = True
         self.application_exit_requested.set()
 
-        # 等调试页完成正在进行的拍摄。
+        # 停止候选扫描和在途模型任务，再等待调试页完成拍摄。
+        if self.model_review_scheduler is not None:
+            self.model_review_scheduler.cancel()
         async with self.command_lock:
+            self.request_model_review_stop()
             await self.close_camera_previews()
 
         # 通知正式监测停止。
         await self.stop()
 
         # 等待后台清理完成，取消请求不提前结束等待。
-        task = self.task
-        if task is not None:
-            while not task.done():
+        monitoring_task = self.task
+        tasks = [task for task in (monitoring_task, self.model_review_task, self.model_review_scheduler) if task]
+        if tasks:
+            completion = asyncio.gather(*tasks, return_exceptions=True)
+            while not completion.done():
                 try:
-                    await asyncio.shield(task)
+                    await asyncio.shield(completion)
                 except asyncio.CancelledError:
                     continue
-            self.recover_cancelled_start(task)
+        if monitoring_task is not None:
+            self.recover_cancelled_start(monitoring_task)
 
         # 向全部订阅客户端发送连接结束标记。
         for queue in self.clients:

@@ -16,7 +16,7 @@ afterEach(() => wrapper.unmount())
 describe('Element Plus 记录筛选', () => {
   it('顶部展示快捷状态分段与核心筛选标签，搜索框使用自身的可访问名称', () => {
     const statusLabels = wrapper.findAll('.status-segment-btn').map((button) => button.text())
-    expect(statusLabels).toEqual(['全部', '待复核', '已复核', '正常'])
+    expect(statusLabels).toEqual(['全部', '待复核', '模型已预审', '已复核', '正常'])
     expect(wrapper.get('.status-segment-btn.active').text()).toBe('全部')
 
     const labels = wrapper

@@ -98,7 +98,7 @@ def test_year_midnight_and_short_previous_month_keep_all_baselines(isolated, loc
             assert slot["total"] > 0 and slot["previous_total"] > 0 and slot["recent_ten"] > 0
     for path in repo.list_month_databases():
         with repo.open_month_database(path) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 4
             for start, finish, machine, cycle, directory in db.execute(
                 "SELECT start_time, finish_time, machine_id, cycle_id, evidence_directory FROM cycle_records"
             ):

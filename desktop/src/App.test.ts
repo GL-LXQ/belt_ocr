@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { nextTick } from 'vue'
+import { ElMessage } from 'element-plus'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import App from './App.vue'
@@ -21,6 +22,7 @@ import {
   runtime,
   monitoringRequestPending,
   runtimeError,
+  startModelReview,
 } from './composables/useRuntime'
 import type { BackendStatus, GpuMemoryUsage, RuntimeMachine, Snapshot } from './lib/types'
 
@@ -213,6 +215,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers()
   mountedApps.splice(0).forEach((wrapper) => wrapper.unmount())
+  ElMessage.closeAll()
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
 })
@@ -874,7 +877,13 @@ describe('统一异常提醒与运行状态', () => {
     expect(wrapper.get('.connection-status').text()).toBe('实时连接')
 
     // 系统清理提示保留，不计入异常徽标。
-    applySnapshot({ ...snapshot, sequence: 3, status: 'failed', running: false, cleanup_failed: true })
+    applySnapshot({
+      ...snapshot,
+      sequence: 3,
+      status: 'failed',
+      running: false,
+      cleanup_failed: true,
+    })
     await flushPromises()
     expect(wrapper.text()).toContain('资源释放失败，暂不可重新启动监测')
     expect(wrapper.get('.abnormal-notifications-trigger').attributes('aria-label')).toContain(
@@ -1204,6 +1213,172 @@ describe('全站顶栏启停监测与统一告警条', () => {
     )
     await flushPromises()
     expect(startBtn().text()).toContain('启动监测')
+  })
+
+  it('监测冲突时停止预审，等待对应任务退出后由用户重新启动监测', async () => {
+    const job = {
+      job_id: 'model-job',
+      status: 'running',
+      source: 'automatic',
+      total: 10,
+      processed: 3,
+      succeeded: 3,
+      failed: 0,
+      skipped: 0,
+      error: '',
+    } as const
+    const defaultFetch = fetchMock.getMockImplementation()!
+    snapshot = { ...snapshot, model_review: job }
+    fetchMock.mockImplementation(async (input: string, options?: RequestInit) => {
+      if (input.endsWith('/monitoring/start')) {
+        return Response.json(
+          {
+            success: false,
+            data: { blocker: 'model_review_active', snapshot },
+            message: '大模型复核正在进行中。',
+          },
+          { status: 409 },
+        )
+      }
+      if (input.endsWith('/model-review/stop')) {
+        expect(JSON.parse(String(options?.body))).toEqual({ job_id: 'model-job' })
+        return Response.json({
+          success: true,
+          data: { ...snapshot, sequence: 2, model_review: { ...job, status: 'stopping' } },
+          message: '',
+        })
+      }
+      return defaultFetch(input, options)
+    })
+
+    const { wrapper } = await mountApp('/machines')
+    expect(wrapper.get('.model-review-control').text()).toContain('3 / 10')
+    await wrapper.get('.monitoring-action-btn').trigger('click')
+    await flushPromises()
+    const body = new DOMWrapper(document.body)
+    expect(body.get('.el-dialog__title').text()).toContain('大模型复核正在进行中')
+    await body
+      .findAll('.el-dialog button')
+      .find((button) => button.text() === '停止大模型复核')!
+      .trigger('click')
+    await flushPromises()
+    expect(body.get('.el-dialog__title').text()).toBe('正在停止大模型复核')
+    expect(body.find('.el-dialog .el-dialog__headerbtn').exists()).toBe(false)
+    expect(body.find('.el-dialog .el-progress').exists()).toBe(true)
+
+    applySnapshot({ ...snapshot, sequence: 3, model_review: { ...job, status: 'idle' } })
+    await flushPromises()
+    expect(body.find('.el-dialog').exists()).toBe(false)
+    expect(wrapper.find('.model-review-control').exists()).toBe(false)
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/monitoring/start')),
+    ).toHaveLength(1)
+  })
+
+  it('手动预审冲突时可以从弹窗停止正在启动的监测', async () => {
+    const defaultFetch = fetchMock.getMockImplementation()!
+    snapshot = {
+      ...snapshot,
+      status: 'starting',
+      running: true,
+      started_at: '2026-08-01T02:30:00Z',
+    }
+    fetchMock.mockImplementation(async (input: string, options?: RequestInit) => {
+      if (input.endsWith('/model-review/start')) {
+        return Response.json(
+          {
+            success: false,
+            data: { blocker: 'monitoring_active', snapshot },
+            message: '监测正在启动。',
+          },
+          { status: 409 },
+        )
+      }
+      if (input.endsWith('/monitoring/stop')) {
+        return Response.json({
+          success: true,
+          data: { ...snapshot, sequence: 2, status: 'stopping' },
+          message: '',
+        })
+      }
+      return defaultFetch(input, options)
+    })
+
+    const { wrapper } = await mountApp('/machines')
+    expect(wrapper.get('.monitoring-action-btn').attributes('disabled')).toBeDefined()
+    expect(await startModelReview(['cycle-1'])).toBe(false)
+    await nextTick()
+    const body = new DOMWrapper(document.body)
+    expect(body.get('.el-dialog__title').text()).toContain('监测正在进行中')
+    await body
+      .findAll('.el-dialog button')
+      .find((button) => button.text() === '停止监测')!
+      .trigger('click')
+    await flushPromises()
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/monitoring/stop')),
+    ).toHaveLength(1)
+    applySnapshot({ ...snapshot, sequence: 3, status: 'stopped', running: false })
+    await flushPromises()
+    expect(body.find('.el-dialog').exists()).toBe(false)
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/model-review/start')),
+    ).toHaveLength(1)
+  })
+
+  it.each(['断开', '超时', '释放失败'])('停止途中发生%s时解除弹窗锁并保留原因', async (failure) => {
+    vi.useFakeTimers()
+    const job = {
+      job_id: 'model-job',
+      status: 'running',
+      source: 'manual',
+      total: 2,
+      processed: 1,
+      succeeded: 1,
+      failed: 0,
+      skipped: 0,
+      error: '',
+    } as const
+    const defaultFetch = fetchMock.getMockImplementation()!
+    snapshot = { ...snapshot, model_review: job }
+    fetchMock.mockImplementation(async (input: string, options?: RequestInit) => {
+      if (input.endsWith('/model-review/stop')) {
+        return Response.json({
+          success: true,
+          data: { ...snapshot, sequence: 2, model_review: { ...job, status: 'stopping' } },
+          message: '',
+        })
+      }
+      return defaultFetch(input, options)
+    })
+
+    const { wrapper } = await mountApp('/machines')
+    const body = new DOMWrapper(document.body)
+    await wrapper.get('.model-review-stop-btn').trigger('click')
+    await body
+      .findAll('.el-dialog button')
+      .find((button) => button.text() === '停止大模型复核')!
+      .trigger('click')
+    await flushPromises()
+    expect(body.find('.el-dialog .el-dialog__headerbtn').exists()).toBe(false)
+    if (failure === '断开') connection.value = 'reconnecting'
+    else if (failure === '超时') await vi.advanceTimersByTimeAsync(60_000)
+    else {
+      applySnapshot({
+        ...snapshot,
+        sequence: 3,
+        model_review: { ...job, status: 'cleanup_failed', error: '显存释放失败' },
+      })
+    }
+    await flushPromises()
+    expect(body.get('.el-dialog .el-alert').text()).toContain(failure)
+    expect(body.find('.el-dialog .el-dialog__headerbtn').exists()).toBe(true)
+    await body
+      .findAll('.el-dialog button')
+      .find((button) => button.text() === '关闭')!
+      .trigger('click')
+    await flushPromises()
+    expect(body.find('.el-dialog').exists()).toBe(false)
   })
 
   it('普通页与总览页统一展示 IO 断线、实时断连、监测故障与单机运行警告且不重复渲染', async () => {

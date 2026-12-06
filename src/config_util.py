@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
 from src.enums import FrequencyMode
 from src.exceptions import ConfigurationValidationError
 from src.yaml_document import load_yaml_document
@@ -32,6 +34,22 @@ LEGACY_DISPLACEMENT_OPTIONS = frozenset({
     "landmark_right_margin_ratio",
     "landmark_vertical_margin_ratio",
 })
+
+
+class ModelReviewSettings(BaseModel):
+    """模型自动预审的本地时段配置。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    auto_enabled: bool = False
+    start_time: str = Field(default="22:00", pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    end_time: str = Field(default="06:00", pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+
+    @model_validator(mode="after")
+    def validate_window(self) -> "ModelReviewSettings":
+        """拒绝起止相同的时段。"""
+        if self.start_time == self.end_time:
+            raise ValueError("自动预审开始时间和结束时间不能相同。")
+        return self
 
 
 def load_default_camera_region(configuration_directory: Path) -> tuple[int, int, int, int]:

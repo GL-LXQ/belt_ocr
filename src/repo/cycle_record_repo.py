@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 
 from src.exceptions import CommitIntegrityConflictError, HistoryReadError, MonthSchemaError
 from src.repo.sqlite_config import (
@@ -78,7 +79,8 @@ class FrequencyRevision:
 class CycleRecordRepo:
     """管理周期结果表结构、正式记录写入、历史读取和人工复核。"""
 
-    TEXT_INDEX_SCHEMA_VERSION = 3
+    TEXT_INDEX_SCHEMA_VERSION = 4
+    MODEL_REVIEW_CONSTRAINT = "CHECK (model_review_suggestion IS NULL OR model_review_error IS NULL)"
     MAX_RECORD_TOTAL_COUNT = 10_000
     FIXED_CATEGORY_MAX_LENGTHS = {
         "2": 2,
@@ -351,7 +353,7 @@ class CycleRecordRepo:
                 raise MonthSchemaError("月库周期表结构已变更，请确认后使用新开发数据库。")
 
         # 创建周期记录表。
-        connection.execute("""
+        connection.execute(f"""
             CREATE TABLE IF NOT EXISTS cycle_records (
                 cycle_id TEXT PRIMARY KEY,
                 machine_id TEXT NOT NULL,
@@ -375,7 +377,9 @@ class CycleRecordRepo:
                 reviewed_lines TEXT,
                 retained_evidence_filenames TEXT,
                 evidence_cleanup_pending INTEGER NOT NULL DEFAULT 0,
-                evidence_cleanup_failed_count INTEGER NOT NULL DEFAULT 0
+                evidence_cleanup_failed_count INTEGER NOT NULL DEFAULT 0,
+                model_review_suggestion TEXT,
+                model_review_error TEXT {CycleRecordRepo.MODEL_REVIEW_CONSTRAINT}
             );
         """)
 
@@ -415,9 +419,20 @@ class CycleRecordRepo:
             WHERE needs_review = 1 AND reviewed_at IS NOT NULL
         """)
 
+        CycleRecordRepo.create_model_review_index(connection)
+
         # 创建类别索引和自动同步触发器。
         CycleRecordRepo.initialize_text_index_schema(connection)
         connection.execute(f"PRAGMA user_version = {CycleRecordRepo.TEXT_INDEX_SCHEMA_VERSION}")
+
+    @staticmethod
+    def create_model_review_index(connection: sqlite3.Connection) -> None:
+        """创建历史筛选成功预审建议所用的局部索引。"""
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_cycle_records_model_review_finish_cycle
+            ON cycle_records (finish_time DESC, cycle_id DESC)
+            WHERE needs_review = 1 AND reviewed_at IS NULL AND model_review_suggestion IS NOT NULL
+        """)
 
     @staticmethod
     def initialize_text_index_schema(connection: sqlite3.Connection) -> None:
@@ -688,7 +703,7 @@ class CycleRecordRepo:
         """按复核状态、机器、结束时间和有效文字分页读取周期历史。
 
         Args:
-            review_status: None 表示全部，normal、pending、reviewed 表示查询状态。
+            review_status: None 表示全部，可选 normal、pending、model_reviewed、reviewed。
             machine_id: None 表示全部机器，否则筛选指定机器。
             limit: 本页最多读取的记录数。
             offset: 跳过的记录数。
@@ -749,7 +764,7 @@ class CycleRecordRepo:
         """按时间倒序跨月统计并读取当前页，每个月内使用同一读快照。
 
         Args:
-            review_status: None 表示全部，normal、pending、reviewed 表示查询状态。
+            review_status: None 表示全部，可选 normal、pending、model_reviewed、reviewed。
             machine_id: None 表示全部机器，否则筛选指定机器。
             limit: 本页最多读取的记录数。
             offset: 跳过的记录数。
@@ -882,7 +897,7 @@ class CycleRecordRepo:
             "record.frequency_reviewed, record.evidence_directory, record.needs_review, "
             "record.reviewed_at, record.reviewed_lines, "
             "record.retained_evidence_filenames, record.evidence_cleanup_pending, "
-            "record.evidence_cleanup_failed_count "
+            "record.evidence_cleanup_failed_count, record.model_review_suggestion, record.model_review_error "
             "FROM cycle_records AS record "
             + where_clause
             + " ORDER BY record.finish_time DESC, record.cycle_id DESC"
@@ -907,7 +922,7 @@ class CycleRecordRepo:
         """整理周期记录列表和总数共用的 SQL 条件与绑定参数。
 
         Args:
-            review_status: None 或 normal、pending、reviewed。
+            review_status: None 或 normal、pending、model_reviewed、reviewed。
             machine_id: 可选机器编号。
             start_finish_time: 可选的 UTC 结束时间下界。
             end_finish_time: 可选的 UTC 结束时间排他上界。
@@ -928,8 +943,10 @@ class CycleRecordRepo:
         parameters = []
         if review_status == "normal":
             conditions.append("record.needs_review = 0")
-        elif review_status == "pending":
+        elif review_status in ("pending", "model_reviewed"):
             conditions.append("record.needs_review = 1 AND record.reviewed_at IS NULL")
+            if review_status == "model_reviewed":
+                conditions.append("record.model_review_suggestion IS NOT NULL")
         elif review_status == "reviewed":
             conditions.append(
                 "record.needs_review = 1 AND record.reviewed_at IS NOT NULL"
@@ -1298,7 +1315,8 @@ class CycleRecordRepo:
             "SELECT cycle_id, machine_id, machine_name, start_time, finish_time, recognized_lines, backup_lines, "
             "final_frequency_hz, original_frequency_hz, reviewed_frequency_hz, frequency_reviewed, "
             "evidence_directory, frequency_image_path, needs_review, review_reason, reviewed_at, reviewed_lines, "
-            "retained_evidence_filenames, evidence_cleanup_pending, evidence_cleanup_failed_count "
+            "retained_evidence_filenames, evidence_cleanup_pending, evidence_cleanup_failed_count, "
+            "model_review_suggestion, model_review_error "
             "FROM cycle_records WHERE cycle_id = ?"
         )
         with self._locate_record(cycle_id, statement, month_path=month_path) as match:
@@ -1315,6 +1333,8 @@ class CycleRecordRepo:
         reviewed_lines: str | None,
         retained_evidence_filenames: str,
         frequency: FrequencyRevision | None = None,
+        *,
+        expected_model_review_revision: str | None = None,
     ) -> bool:
         """只对尚未复核的周期记录写入人工结论。
 
@@ -1324,6 +1344,7 @@ class CycleRecordRepo:
             reviewed_lines: 人工文字 JSON；确认原结果时为 None。
             retained_evidence_filenames: 已验证留存图片文件名 JSON。
             frequency: 人工频率修订，省略时保持原频率。
+            expected_model_review_revision: 批量确认预览中取得的建议版本。
 
         Returns:
             返回示例：
@@ -1331,7 +1352,10 @@ class CycleRecordRepo:
                 False  # 记录已复核或不属于待复核记录
         """
         # 完成复核时写入时间和留存清单。
-        assignments = "reviewed_at = ?, retained_evidence_filenames = ?"
+        assignments = (
+            "reviewed_at = ?, retained_evidence_filenames = ?, "
+            "model_review_suggestion = NULL, model_review_error = NULL"
+        )
         parameters = (reviewed_at, retained_evidence_filenames)
 
         # 只写入本次提交的文字和频率。
@@ -1342,12 +1366,49 @@ class CycleRecordRepo:
             assignments += ", frequency_reviewed = 1, final_frequency_hz = ?"
             parameters += (frequency.value_hz,)
 
-        # 只受理首个待复核提交。
+        # 批量提交在结案的同一条 SQL 核对建议版本。
+        condition = "cycle_id = ? AND needs_review = 1 AND reviewed_at IS NULL"
+        parameters += (cycle_id,)
+        if expected_model_review_revision is not None:
+            condition += " AND json_extract(model_review_suggestion, '$.revision') = ?"
+            parameters += (expected_model_review_revision,)
         return self._update_record(
             cycle_id,
             f"UPDATE cycle_records SET {assignments}, evidence_cleanup_pending = 1, evidence_cleanup_failed_count = 0 "
+            f"WHERE {condition}",
+            parameters,
+        )
+
+    def iter_model_review_candidates(
+        self, start_time: str, end_time: str, cancel_event: Event | None,
+    ) -> Iterator[tuple[str, str]]:
+        """按完成时间倒序读取从未尝试预审的周期编号和复核原因。"""
+        for month_path in self.list_month_databases(start_time, end_time):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            with self.open_month_database(month_path, read_only=True) as connection:
+                rows = connection.execute("""
+                    SELECT cycle_id, review_reason FROM cycle_records
+                    WHERE needs_review = 1 AND reviewed_at IS NULL AND review_reason IS NOT NULL
+                      AND model_review_suggestion IS NULL AND model_review_error IS NULL
+                      AND finish_time >= ? AND finish_time < ?
+                    ORDER BY finish_time DESC, cycle_id DESC
+                """, (start_time, end_time))
+                for cycle_id, review_reason in rows:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    yield cycle_id, review_reason
+
+    def save_model_review(
+        self, cycle_id: str, suggestion: str | None, error: str | None, cancel_event: Event,
+    ) -> bool:
+        """仅给仍未结案的周期保存建议或失败原因，取消后跳过写入。"""
+        return self._update_record(
+            cycle_id,
+            "UPDATE cycle_records SET model_review_suggestion = ?, model_review_error = ? "
             "WHERE cycle_id = ? AND needs_review = 1 AND reviewed_at IS NULL",
-            (*parameters, cycle_id),
+            (suggestion, error, cycle_id),
+            cancel_event=cancel_event,
         )
 
     def update_record(
@@ -1453,19 +1514,34 @@ class CycleRecordRepo:
         parameters: tuple,
         *,
         month_path: Path | None = None,
+        cancel_event: Event | None = None,
     ) -> bool:
         """执行单条周期条件更新，遇到 SQLite 写锁竞争时重新连接并重试一次。"""
         for attempt_number in range(2):
+            if cancel_event is not None and cancel_event.is_set():
+                return False
             try:
                 # 在定位周期的同一连接内更新，写事务的异常由原有重试流程处理。
                 with self._locate_record(cycle_id, month_path=month_path, write_attempt=attempt_number) as match:
                     if match is None:
                         return False
                     connection = match[1]
+                    if cancel_event is not None:
+                        # 预审等锁时也须尽快响应停止，人工写入沿用原有等待期限。
+                        connection.execute("PRAGMA busy_timeout = 250")
                     with connection:
                         connection.execute("BEGIN IMMEDIATE")
+                        if cancel_event is not None and cancel_event.is_set():
+                            return False
                         return connection.execute(statement, parameters).rowcount == 1
             except sqlite3.OperationalError as error:
-                if not is_sqlite_busy_error(error) or attempt_number == 1:
+                if not is_sqlite_busy_error(error):
                     raise
-                time.sleep(0.1)
+                if cancel_event is not None and cancel_event.is_set():
+                    return False
+                if attempt_number == 1:
+                    raise
+                if cancel_event is None:
+                    time.sleep(0.1)
+                else:
+                    cancel_event.wait(0.1)

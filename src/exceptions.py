@@ -67,6 +67,10 @@ class OcrAbortedError(RuntimeError):
     """表示程序已主动请求停止 OCR。"""
 
 
+class ModelReviewCleanupError(RuntimeError):
+    """模型任务退出时无法确认推理资源已释放。"""
+
+
 class OCRProcessingError(Exception):
     """表示本轮 OCR 处理过程中发生了可识别的处理错误。"""
 

@@ -1,5 +1,5 @@
-import { ref, shallowRef } from 'vue'
-import { api, errorText, requestOptions } from '../lib/api'
+import { ref, shallowRef, watch } from 'vue'
+import { api, ApiError, errorText, requestOptions } from '../lib/api'
 import { createSseParser } from '../lib/sse'
 import type { Envelope, Snapshot } from '../lib/types'
 export const runtime = shallowRef<Snapshot | null>(null)
@@ -9,6 +9,17 @@ export const connection = ref<'connecting' | 'connected' | 'reconnecting' | 'clo
 export const runtimeError = ref('')
 export const lastUpdate = ref<Date | null>(null)
 export const monitoringRequestPending = ref(false)
+export const modelReviewRequestPending = ref(false)
+type StopTarget = 'monitoring' | 'model_review'
+interface RuntimeStopDialog {
+  phase: 'confirm' | 'pending' | 'failed'
+  target: StopTarget
+  targetId: string | null
+  conflict: boolean
+  message: string
+}
+export const runtimeStopDialog = shallowRef<RuntimeStopDialog | null>(null)
+const stopWaitMs = 60_000
 let streamController: AbortController | null = null
 let connectionGeneration = 0
 const streamSilenceMs = 45_000
@@ -148,6 +159,74 @@ export function disconnectRuntime({ clearSnapshot = false } = {}) {
     runtimeError.value = ''
   }
 }
+
+/** 请求运行命令，仅将结果应用到发起时的连接。 */
+async function sendRuntimeCommand(path: string, payload?: object, signal?: AbortSignal) {
+  const generation = connectionGeneration
+  try {
+    const snapshot = await api<Snapshot>(path, {
+      method: 'POST',
+      body: payload ? JSON.stringify(payload) : undefined,
+      signal,
+    })
+    if (generation !== connectionGeneration || signal?.aborted) return false
+    applySnapshot(snapshot)
+    runtimeError.value = ''
+    return true
+  } catch (error) {
+    if (generation !== connectionGeneration || signal?.aborted) return false
+    throw error
+  }
+}
+
+/** 打开停止确认，记录操作员看到的任务。 */
+export function openRuntimeStop(target: StopTarget, conflict = false) {
+  if (runtimeStopDialog.value?.phase === 'pending') return
+  const snapshot = runtime.value
+  const targetId =
+    (target === 'monitoring' ? snapshot?.started_at : snapshot?.model_review?.job_id) ?? null
+  runtimeStopDialog.value = { phase: 'confirm', target, targetId, conflict, message: '' }
+}
+
+/** 关闭可关闭的停止弹窗。 */
+export function dismissRuntimeStop() {
+  if (runtimeStopDialog.value?.phase !== 'pending') runtimeStopDialog.value = null
+}
+
+/** 在命令发生互斥冲突时，依据当前快照打开确认或状态提示。 */
+function showRuntimeConflict(error: unknown, opposingTarget: StopTarget): boolean {
+  if (!(error instanceof ApiError) || error.status !== 409) return false
+  const data = error.data as { blocker?: string; snapshot?: Snapshot } | undefined
+  if (!data?.blocker || !data.snapshot) return false
+  applySnapshot(data.snapshot)
+  if (runtimeStopDialog.value?.phase === 'pending') return true
+
+  const target = data.blocker.startsWith('monitoring_')
+    ? 'monitoring'
+    : data.blocker.startsWith('model_review_')
+      ? 'model_review'
+      : opposingTarget
+  const snapshot = runtime.value
+  const canStop =
+    target === opposingTarget &&
+    (target === 'monitoring'
+      ? data.blocker === 'monitoring_active' &&
+        !snapshot?.cleanup_failed &&
+        (snapshot?.status === 'starting' || snapshot?.status === 'running')
+      : data.blocker === 'model_review_active' && snapshot?.model_review?.status === 'running')
+  if (canStop) openRuntimeStop(target, true)
+  else {
+    runtimeStopDialog.value = {
+      phase: 'failed',
+      target,
+      targetId: null,
+      conflict: true,
+      message: error.message,
+    }
+  }
+  return true
+}
+
 /**
  * 请求启停监测并更新运行快照。
  * Args:
@@ -158,18 +237,83 @@ export function disconnectRuntime({ clearSnapshot = false } = {}) {
 export async function controlMonitoring(action: 'start' | 'stop') {
   if (monitoringRequestPending.value) return
   monitoringRequestPending.value = true
-  const connectionGenerationAtStart = connectionGeneration
   try {
-    const snapshot = await api<Snapshot>(`/monitoring/${action}`, { method: 'POST' })
-    // 只将操作结果写入发起请求时的连接。
-    if (connectionGenerationAtStart !== connectionGeneration) return
-    applySnapshot(snapshot)
-    runtimeError.value = ''
+    await sendRuntimeCommand(`/monitoring/${action}`)
   } catch (error) {
-    if (connectionGenerationAtStart !== connectionGeneration) return
-    runtimeError.value = errorText(error)
+    if (action !== 'start' || !showRuntimeConflict(error, 'model_review')) {
+      runtimeError.value = errorText(error)
+    }
   } finally {
     // 已提交的操作结束后释放操作锁。
     monitoringRequestPending.value = false
   }
+}
+
+/** 请求手动预审，遇互斥时交由全局停止弹窗处理。 */
+export async function startModelReview(cycleIds: string[]): Promise<boolean> {
+  if (modelReviewRequestPending.value) return false
+  modelReviewRequestPending.value = true
+  try {
+    return await sendRuntimeCommand('/model-review/start', { cycle_ids: cycleIds })
+  } catch (error) {
+    if (showRuntimeConflict(error, 'monitoring')) return false
+    throw error
+  } finally {
+    modelReviewRequestPending.value = false
+  }
+}
+
+/** 请求停止并等待对应任务释放资源。Returns: 是否确认已停止。 */
+export async function confirmRuntimeStop(): Promise<boolean> {
+  const dialog = runtimeStopDialog.value
+  if (dialog?.phase !== 'confirm') return false
+  runtimeStopDialog.value = { ...dialog, phase: 'pending' }
+  const controller = new AbortController()
+
+  return new Promise((resolve) => {
+    let finished = false
+    const finish = (message = '') => {
+      if (finished) return
+      finished = true
+      unwatch()
+      clearTimeout(timer)
+      controller.abort()
+      runtimeStopDialog.value = message ? { ...dialog, phase: 'failed', message } : null
+      resolve(!message)
+    }
+    const checkStatus = () => {
+      if (connection.value !== 'connected') {
+        finish('实时连接已断开，停止结果未确认。')
+        return
+      }
+
+      // 等待发起操作时的任务退出，防止把新任务的状态当作停止结果。
+      const snapshot = runtime.value
+      if (dialog.target === 'monitoring' && snapshot) {
+        if (snapshot.cleanup_failed) {
+          finish(snapshot.failure_summary || snapshot.failure || '监测资源释放失败。')
+        } else if (!snapshot.running) finish()
+        else if (snapshot.started_at !== dialog.targetId) finish('监测任务已变化，请重新操作。')
+      } else if (dialog.target === 'model_review' && snapshot?.model_review) {
+        const job = snapshot.model_review
+        if (job.status === 'cleanup_failed') finish(job.error || '大模型预审资源释放失败。')
+        else if (job.status === 'idle') finish()
+        else if (job.job_id !== dialog.targetId) finish('预审任务已变化，请重新操作。')
+      }
+    }
+    const unwatch = watch([runtime, connection], checkStatus, { flush: 'sync' })
+    const timer = setTimeout(() => finish('等待停止超时，请查看最新运行状态。'), stopWaitMs)
+    checkStatus()
+    if (finished) return
+
+    // 对方已经开始收尾时，仅等终态，避免再次发送停止命令。
+    const monitoring = dialog.target === 'monitoring'
+    const status = monitoring ? runtime.value?.status : runtime.value?.model_review?.status
+    if (status === 'stopping') return
+    const path = monitoring ? '/monitoring/stop' : '/model-review/stop'
+    const payload = monitoring ? undefined : { job_id: dialog.targetId }
+    void sendRuntimeCommand(path, payload, controller.signal).catch((error) =>
+      finish(errorText(error)),
+    )
+  })
 }

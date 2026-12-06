@@ -8,10 +8,9 @@ from pathlib import Path
 import secrets
 from threading import Event
 
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError as PydanticValidationError
 
 from fastapi import FastAPI, Request
-from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
@@ -21,6 +20,7 @@ from src.config_util import (
     AppConfig,
     DEFAULT_FREQUENCY_EXPOSURE,
     DEFAULT_FREQUENCY_REGION,
+    ModelReviewSettings,
     load_default_motion_band,
     load_frequency_camera_defaults,
     read_configuration_settings,
@@ -37,17 +37,20 @@ from src.service.abnormal_event_service import AbnormalEventService
 from src.service.machine_service import MachineService
 from src.service.configuration_service import ConfigurationService
 from src.service.cycle_record_service import CycleRecordService
+from src.service.model_review_service import ModelReviewService
 from src.api.abnormal_event_routes import create_abnormal_event_router
 from src.api.machine_routes import create_machine_router
 from src.api.cycle_record_routes import create_cycle_record_router
 from src.api.camera_debug_routes import create_camera_debug_router
 from src.api.configuration_routes import create_configuration_router
 from src.api.evidence_routes import create_evidence_router
+from src.api.model_review_routes import create_model_review_router
 from src.api.gpu_memory_routes import create_gpu_memory_router
 from src.api.disk_status_routes import create_disk_status_router
-from src.api.responses import ResourceStreamingResponse, make_response
-from src.api.models import ApiResult, RuntimeSnapshot
+from src.api.responses import ResourceStreamingResponse, make_response, make_runtime_response
+from src.api.models import ApiResult, RuntimeConflict, RuntimeSnapshot
 from src.api.security import DEFAULT_ORIGINS, LocalSessionMiddleware
+from src.yaml_document import load_yaml_document
 
 
 logger = logging.getLogger(__name__)
@@ -87,20 +90,6 @@ async def handle_app_error(request: Request, error: AppError) -> JSONResponse:
     if data is None and error.field is not None:
         data = {"field": error.field}
     return make_response(Result.error(str(error), data=data), error.status_code)
-
-
-def make_runtime_response(result: Result, failure_status: int = 400) -> JSONResponse:
-    """校验完整快照结构后构造运行命令响应。
-
-    Args:
-        result: 包含完整运行快照的结果。
-        failure_status: 命令拒绝时使用的 HTTP 状态码。
-
-    Returns:
-        JSONResponse(...)  # data 通过 RuntimeSnapshot 的机器和周期字段校验
-    """
-    content = ApiResult[RuntimeSnapshot].model_validate(jsonable_encoder(result)).model_dump(mode="json")
-    return JSONResponse(content, status_code=200 if result.success else failure_status)
 
 
 def create_app(
@@ -144,14 +133,14 @@ def create_app(
         Returns:
             None  # 上下文结束后清理任务已结束、监测资源已释放
         """
-        def initialize_services() -> None:
+        def initialize_services() -> ModelReviewSettings:
             """初始化缺省仓储，并发布应用共享的业务服务。
 
             Args:
                 无外部参数，使用应用创建时注入的服务和配置目录。
 
             Returns:
-                共享服务已写入应用状态。
+                启动时生效的自动预审设置。共享服务已写入应用状态。
             """
             # 默认服务读取配置，注入服务沿用其业务库。
             needs_database = machine_service is None or cycle_record_service is None or abnormal_event_service is None
@@ -201,9 +190,20 @@ def create_app(
             application.state.configuration_service = configuration_service or ConfigurationService(
                 configuration_directory,
             )
+            application.state.model_review_service = ModelReviewService(application.state.cycle_record_service)
+
+            # 自动配置无效时仍允许打开系统配置页修正。
+            configuration_path = configuration_directory / "config.yaml"
+            if configuration_path.is_file():
+                document = load_yaml_document(configuration_path)
+                try:
+                    return ModelReviewSettings.model_validate(document.get("model_review") or {})
+                except PydanticValidationError as error:
+                    logger.warning("自动预审配置无效，自动预审暂时关闭。%s", error)
+            return ModelReviewSettings()
 
         # 在线程中初始化文件、数据库及共享业务服务。
-        await asyncio.to_thread(initialize_services)
+        model_review_settings = await asyncio.to_thread(initialize_services)
 
         # 建立当前应用共用的运行宿主。
         shared_runtime_host = runtime_host or RuntimeHost(
@@ -232,6 +232,9 @@ def create_app(
         try:
             # 发布初始机器状态。
             await shared_runtime_host.refresh_machines()
+            shared_runtime_host.start_model_review_scheduler(
+                application.state.model_review_service, model_review_settings,
+            )
 
             # 仅为应用自行创建的服务启动定时清理，保持测试注入隔离。
             if cycle_record_service is None:
@@ -384,7 +387,7 @@ def create_app(
             headers={"X-Accel-Buffering": "no"},
         )
 
-    @application.post("/api/v1/monitoring/start", response_model=ApiResult[RuntimeSnapshot])
+    @application.post("/api/v1/monitoring/start", response_model=ApiResult[RuntimeSnapshot | RuntimeConflict])
     async def start_monitoring(request: Request):
         """请求唯一宿主启动监测。
 
@@ -427,6 +430,7 @@ def create_app(
     # 注册机台、周期记录和异常事件接口。
     application.include_router(create_machine_router(), prefix="/api/v1")
     application.include_router(create_cycle_record_router(), prefix="/api/v1")
+    application.include_router(create_model_review_router(), prefix="/api/v1")
     application.include_router(create_abnormal_event_router(), prefix="/api/v1")
 
     # 登记配置接口，保存请求仍需检查监测是否已停止。

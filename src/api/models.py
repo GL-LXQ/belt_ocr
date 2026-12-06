@@ -3,10 +3,11 @@
 from datetime import date
 from typing import Annotated, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, TypeAdapter, WithJsonSchema
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, StringConstraints, TypeAdapter, WithJsonSchema
 from pydantic import field_validator, model_validator
 
 from src.config_util import DEFAULT_COLD_START_DURATION_MS, DEFAULT_COLD_START_INTERVAL_MS, MAX_DI_CHANNEL
+from src.config_util import ModelReviewSettings
 from src.enums import AbnormalHandlingStatus
 
 
@@ -170,6 +171,55 @@ class ReviewInput(FrequencyInput):
         return image_ids
 
 
+CycleIdentifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class ModelReviewCyclesInput(BaseModel):
+    """当前页提交的周期集合。"""
+
+    model_config = ConfigDict(extra="forbid")
+    cycle_ids: list[CycleIdentifier] = Field(min_length=1)
+
+    @field_validator("cycle_ids")
+    @classmethod
+    def validate_cycle_ids(cls, cycle_ids: list[str]) -> list[str]:
+        """去重后限定为一个历史页的最大容量。"""
+        unique_cycle_ids = list(dict.fromkeys(cycle_ids))
+        if len(unique_cycle_ids) > 200:
+            raise ValueError("一次最多处理 200 条周期记录。")
+        return unique_cycle_ids
+
+
+class StopModelReviewInput(BaseModel):
+    """指定操作员正在查看的预审任务。"""
+
+    model_config = ConfigDict(extra="forbid")
+    job_id: str = Field(min_length=1)
+
+
+class ModelReviewConfirmationEntry(BaseModel):
+    """锁定操作员确认过的周期和建议版本。"""
+
+    model_config = ConfigDict(extra="forbid")
+    cycle_id: CycleIdentifier
+    revision: str = Field(min_length=1)
+
+
+class ModelReviewConfirmationInput(BaseModel):
+    """逐条确认已预览的模型建议。"""
+
+    model_config = ConfigDict(extra="forbid")
+    entries: list[ModelReviewConfirmationEntry] = Field(min_length=1, max_length=200)
+
+    @field_validator("entries")
+    @classmethod
+    def validate_entries(cls, entries: list[ModelReviewConfirmationEntry]) -> list[ModelReviewConfirmationEntry]:
+        """同一个确认请求内每个周期只提交一次。"""
+        if len({entry.cycle_id for entry in entries}) != len(entries):
+            raise ValueError("批量确认不能包含重复的周期记录。")
+        return entries
+
+
 class AbnormalHandlingInput(BaseModel):
     """指定异常事件的人工处理目标状态。"""
 
@@ -265,6 +315,20 @@ class RuntimeCycle(BaseModel):
     errors: list[str]
 
 
+class ModelReviewProgress(BaseModel):
+    """展示当前模型任务，空闲时保留最近一次终态。"""
+
+    job_id: str | None = None
+    status: Literal["idle", "running", "stopping", "cleanup_failed"] = "idle"
+    source: Literal["manual", "automatic"] | None = None
+    total: int = Field(default=0, ge=0)
+    processed: int = Field(default=0, ge=0)
+    succeeded: int = Field(default=0, ge=0)
+    failed: int = Field(default=0, ge=0)
+    skipped: int = Field(default=0, ge=0)
+    error: str = ""
+
+
 class RuntimeSnapshot(BaseModel):
     """定义 HTTP 和每次 SSE 事件共用的完整恢复快照。"""
 
@@ -278,5 +342,18 @@ class RuntimeSnapshot(BaseModel):
     sequence: int = Field(ge=0)
     abnormal_events_revision: int = Field(default=0, ge=0)
     abnormal_events_latest_id: int = Field(default=0, ge=0)
+    model_review: ModelReviewProgress = Field(default_factory=ModelReviewProgress)
+    model_review_settings: ModelReviewSettings = Field(default_factory=ModelReviewSettings)
+    model_review_revision: int = Field(default=0, ge=0)
     machines: list[RuntimeMachine]
     cycles: list[RuntimeCycle]
+
+
+class RuntimeConflict(BaseModel):
+    """为命令互斥弹窗保留稳定阻塞原因及当前快照。"""
+
+    blocker: Literal[
+        "monitoring_active", "monitoring_stopping", "monitoring_cleanup_failed",
+        "model_review_active", "model_review_stopping", "model_review_cleanup_failed", "closing",
+    ]
+    snapshot: RuntimeSnapshot

@@ -17,6 +17,7 @@ from pydantic import ValidationError as PydanticValidationError
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError as RoundTripYamlError
 from ruamel.yaml.representer import SafeRepresenter
+from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
 from src.ocr_pipeline.config import DiagnosticsConfig, OCRConfig
 from src.camera.hikrobot_sdk import MVS_BINDING_RELATIVE_PATH
@@ -26,6 +27,7 @@ from src.config_util import (
     CONFIGURATION_SECTIONS,
     DisplacementFilterConfig,
     FREQUENCY_ROI_FIELDS,
+    ModelReviewSettings,
     prepare_configuration_settings,
     validate_default_frequency_region,
     validate_modbus_port,
@@ -73,6 +75,9 @@ EDITABLE_SECTIONS = {
     "ocr.worker_count": "ocr",
     "max_cycle_open_ms": "machine",
     "logging.log_level": "logging",
+    "model_review.auto_enabled": "model_review",
+    "model_review.start_time": "model_review",
+    "model_review.end_time": "model_review",
 }
 INTEGER_FIELDS = {
     "capture_qualified_frame_count",
@@ -203,8 +208,10 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
         else:
             settings[key] = default_value
 
-    # 读取诊断和 OCR 段落中允许页面编辑的字段。
-    for section_name, model in (("diagnostics", DiagnosticsConfig), ("ocr", OCRConfig)):
+    # 读取独立段落中允许页面编辑的字段。
+    for section_name, model in (
+        ("diagnostics", DiagnosticsConfig), ("ocr", OCRConfig), ("model_review", ModelReviewSettings),
+    ):
         section = document.get(section_name) or {}
         for name, definition in model.model_fields.items():
             key = f"{section_name}.{name}"
@@ -418,14 +425,18 @@ class ConfigurationService:
             document[target_section] = deepcopy(document.get(target_section) or {})
             document[target_section][name] = deepcopy(value)
 
-        # 校验系统页面允许编辑的诊断和 OCR 段落。
-        section_models = (("diagnostics", DiagnosticsConfig), ("ocr", OCRConfig))
+        # 校验系统页面允许编辑的独立段落。
+        section_models = (
+            ("diagnostics", DiagnosticsConfig), ("ocr", OCRConfig), ("model_review", ModelReviewSettings),
+        )
         for section_name, model in section_models:
             try:
                 model.model_validate(document.get(section_name) or {})
             except PydanticValidationError as error:
                 detail = error.errors()[0]
                 field_name = str(detail["loc"][0]) if detail["loc"] else "w"
+                if section_name == "model_review" and not detail["loc"]:
+                    field_name = "end_time"
                 raise ValidationError(
                     f"{section_name} 配置校验失败：{detail['msg']}",
                     field=f"{section_name}.{field_name}",
@@ -573,6 +584,14 @@ class ConfigurationService:
                 merge_commented_configuration_values(
                     self.document, document, commented_document
                 )
+
+                # 兼容 YAML 1.1 读取器对无引号 22:00 的数字解析。
+                model_review = commented_document.get("model_review")
+                if isinstance(model_review, dict):
+                    for time_field in ("start_time", "end_time"):
+                        if time_field in model_review:
+                            model_review[time_field] = DoubleQuotedScalarString(model_review[time_field])
+
                 # 将带注释的配置树输出为待保存内容。
                 content_buffer = StringIO()
                 yaml_formatter.dump(commented_document, content_buffer)

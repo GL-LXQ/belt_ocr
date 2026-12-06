@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onDeactivated, reactive, ref, watch } from 'vue'
+import { computed, inject, onActivated, onDeactivated, reactive, ref, watch } from 'vue'
+import { routerKey } from 'vue-router'
 import Decimal from 'decimal.js'
 import {
   ArrowLeft,
@@ -16,6 +17,7 @@ import {
 import { api, errorText } from '../lib/api'
 import {
   effectiveLines,
+  formatCategorizedLines,
   formatDate,
   formatFrequency,
   reviewLabels,
@@ -29,11 +31,14 @@ import {
   type CycleRecord,
   type EvidenceImage,
   type FrequencyRange,
+  type ModelReviewConfirmResult,
+  type ModelReviewPreview,
   type ReviewItem,
   type ReviewResult,
 } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import { useRecords } from '../composables/useRecords'
+import { runtime, startModelReview } from '../composables/useRuntime'
 import { resolveAdjustedPage, usePagedTableRowHeight } from '../composables/usePagedTableRowHeight'
 import RecordFilters from '../components/RecordFilters.vue'
 import StatePanel from '../components/StatePanel.vue'
@@ -43,6 +48,7 @@ import AuthenticatedImage from '../components/AuthenticatedImage.vue'
 import HistorySearchText from '../components/HistorySearchText.vue'
 
 const tablePageSize = ref(20)
+const router = inject(routerKey, null)
 let syncTableLayout: (() => number) | null = null
 
 const {
@@ -88,6 +94,8 @@ interface ReviewDraft {
   frequencyText: string
   frequencyEdited: boolean
   textEdited: boolean
+  modelRevision: string | null
+  modelId: string | null
 }
 
 const drafts = reactive<Record<string, ReviewDraft>>({})
@@ -99,9 +107,16 @@ const cleanupError = ref('')
 const cleanupRetrying = ref(false)
 const confirmVisible = ref(false)
 const confirmItems = ref<ReviewItem[]>([])
-const confirmTextEdited = ref(false)
+const confirmWritesText = ref(false)
+const confirmMock = ref(false)
+const confirmCycleId = ref('')
 const confirmSelectedImageIds = ref<string[]>([])
+const confirmEvidenceCount = ref(0)
 const confirmFrequencyText = ref('')
+const confirmWritesFrequency = ref(false)
+const confirmDeleteCount = computed(() =>
+  Math.max(0, confirmEvidenceCount.value - confirmSelectedImageIds.value.length),
+)
 const editingRecord = ref(false)
 const frequencyFocused = ref(false)
 const editConfirmVisible = ref(false)
@@ -113,6 +128,7 @@ const frequencyRange = useRequest<FrequencyRange>()
 const evidenceCount = ref<number | null>(null)
 const evidenceState = ref('')
 const selectedEvidenceImageIds = ref<string[]>([])
+const evidenceSelectionEdited = ref(false)
 const frequencyImage = ref<EvidenceImage | null>(null)
 const frequencyPreviewVisible = ref(false)
 const copyError = ref('')
@@ -229,6 +245,65 @@ const evidenceReady = computed(
 )
 
 const pageRecords = computed(() => data.value?.records ?? [])
+const selectedPageIds = ref<string[]>([])
+const selectableRecords = computed(() =>
+  pageRecords.value.filter((item) => reviewStatus(item) === 'pending'),
+)
+const checkedRecords = computed(() =>
+  selectableRecords.value.filter((item) => selectedPageIds.value.includes(item.cycle_id)),
+)
+const startPending = ref(false)
+const startError = ref('')
+const batchVisible = ref(false)
+const batchPreview = useRequest<ModelReviewPreview>()
+const batchResult = ref<ModelReviewConfirmResult | null>(null)
+const batchSaving = ref(false)
+const batchError = ref('')
+const batchMock = ref(false)
+const reviewScheduleLabel = computed(() => {
+  const settings = runtime.value?.model_review_settings
+  if (!settings) return '自动预审 · 未读取'
+  const status = settings.auto_enabled ? '开启' : '关闭'
+  return `自动预审 · ${status} · ${settings.start_time}–${settings.end_time}`
+})
+const pageSelectionLocked = computed(() =>
+  Boolean(
+    loading.value ||
+    stale.value ||
+    startPending.value ||
+    batchPreview.loading.value ||
+    batchSaving.value,
+  ),
+)
+
+// 翻页和筛选改变选择范围，同页刷新只移除不再可复核的记录。
+watch(
+  () => [applied.value, page.value, tablePageSize.value],
+  () => {
+    selectedPageIds.value = []
+  },
+  { flush: 'sync' },
+)
+watch(selectableRecords, (rows) => {
+  const ids = new Set(rows.map((row) => row.cycle_id))
+  selectedPageIds.value = selectedPageIds.value.filter((id) => ids.has(id))
+})
+
+const batchSummary = computed(() => {
+  const entries = batchResult.value?.entries ?? []
+  const succeeded = entries.filter((entry) => entry.status === 'succeeded')
+  const skipped = entries.filter((entry) => entry.status === 'skipped')
+  const failed = entries.filter((entry) => entry.status === 'failed')
+  const waiting = succeeded.filter((entry) => entry.cleanup_pending)
+  return {
+    succeeded: succeeded.length,
+    skipped: [...(batchPreview.data.value?.skipped ?? []), ...skipped],
+    failed,
+    waiting,
+    deleted: succeeded.reduce((total, entry) => total + (entry.deleted_count ?? 0), 0),
+  }
+})
+
 const unavailableMonths = computed(() =>
   (data.value?.unavailable_months ?? [])
     .map((month) => `${month.slice(0, 4)} 年 ${Number(month.slice(5))} 月`)
@@ -418,6 +493,72 @@ function handleRowClick(row: CycleRecord) {
   openRecordDetail(row.cycle_id)
 }
 
+// 多选仅作用于当前页的待复核记录。
+function selectPageRecord(cycleId: string, checked: boolean) {
+  if (pageSelectionLocked.value) return
+  if (checked) selectedPageIds.value = [...selectedPageIds.value, cycleId]
+  else selectedPageIds.value = selectedPageIds.value.filter((id) => id !== cycleId)
+}
+
+function selectPageRecords(checked: boolean) {
+  if (pageSelectionLocked.value) return
+  selectedPageIds.value = checked ? selectableRecords.value.map((row) => row.cycle_id) : []
+}
+
+/** 对当前选择发起模型预审，互斥交互由共享运行控制处理。 */
+async function startSelectedReview() {
+  if (pageSelectionLocked.value || !checkedRecords.value.length) return
+  startError.value = ''
+  startPending.value = true
+  try {
+    await startModelReview(checkedRecords.value.map((row) => row.cycle_id))
+  } catch (failure) {
+    startError.value = errorText(failure)
+  } finally {
+    startPending.value = false
+  }
+}
+
+/** 读取所选周期的留图和删除预览，交由操作员确认。 */
+async function requestBatchPreview() {
+  if (pageSelectionLocked.value || !checkedRecords.value.length) return
+  const rows = checkedRecords.value
+  batchError.value = ''
+  batchResult.value = null
+  batchMock.value = rows.some((row) => row.model_review_suggestion?.model_id === 'mock')
+  batchVisible.value = true
+  await batchPreview.run(
+    (signal) =>
+      api('/model-review/confirmation-preview', {
+        method: 'POST',
+        body: JSON.stringify({ cycle_ids: rows.map((row) => row.cycle_id) }),
+        signal,
+      }),
+    true,
+  )
+}
+
+/** 提交确认窗显示的建议版本，并展示本批实际处理结果。 */
+async function confirmBatchReview() {
+  const preview = batchPreview.data.value
+  if (!batchVisible.value || !preview?.entries.length || batchSaving.value || batchResult.value)
+    return
+  batchError.value = ''
+  batchSaving.value = true
+  try {
+    batchResult.value = await api<ModelReviewConfirmResult>('/model-review/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ entries: preview.entries }),
+    })
+    if (selectedId.value) await readDetail()
+    await load()
+  } catch (failure) {
+    batchError.value = errorText(failure)
+  } finally {
+    batchSaving.value = false
+  }
+}
+
 const ALPHANUMERIC_PATTERN = /^[A-Za-z0-9]+$/
 
 /**
@@ -490,6 +631,7 @@ function getReviewFieldErrors(value: ReviewDraft, includeLengthError: boolean) {
  *   ReviewDraft // 每个位数区域已填充，8 位至少保留一条输入框
  */
 function createReviewDraft(record: CycleRecord): ReviewDraft {
+  const suggestion = reviewStatus(record) === 'pending' ? record.model_review_suggestion : null
   const value: ReviewDraft = {
     longText: '',
     eightTexts: [],
@@ -498,9 +640,12 @@ function createReviewDraft(record: CycleRecord): ReviewDraft {
     frequencyText: String(record.final_frequency_hz ?? ''),
     frequencyEdited: false,
     textEdited: false,
+    modelRevision: suggestion?.revision ?? null,
+    modelId: suggestion?.model_id ?? null,
   }
   const activeItems =
-    record.reviewed_lines !== null ? record.reviewed_items : record.recognized_items
+    suggestion?.items ??
+    (record.reviewed_lines !== null ? record.reviewed_items : record.recognized_items)
   if (activeItems && activeItems.length > 0) {
     // 优先按已保存的类别精准回填，避免短文本串槽。
     for (const item of activeItems) {
@@ -631,10 +776,37 @@ const cleanupWarning = computed(
 
 let detailSequence = 0
 let copySequence = 0
+let historyActive = true
 
-onDeactivated(() => {
-  selectedId.value = ''
+onActivated(() => {
+  historyActive = true
 })
+onDeactivated(() => {
+  historyActive = false
+  selectedId.value = ''
+  selectedPageIds.value = []
+  batchVisible.value = false
+})
+watch(batchVisible, (visible) => {
+  if (!visible) batchPreview.cancel()
+})
+
+// 只响应预审数据变更，其他运行进度不重读历史页。
+watch(
+  () => runtime.value?.model_review_revision,
+  (version, previous) => {
+    if (
+      version == null ||
+      version === previous ||
+      !historyActive ||
+      batchSaving.value ||
+      saving.value
+    )
+      return
+    void load()
+    if (selectedId.value) void readDetail()
+  },
+)
 
 /**
  * 重新读取当前周期的完整周期记录。
@@ -671,17 +843,31 @@ watch(selectedId, (id) => {
   updateFrequencyImage(null)
   if (id) {
     selectedEvidenceImageIds.value = []
+    evidenceSelectionEdited.value = false
     evidenceCount.value = null
     evidenceState.value = ''
     void readDetail()
   }
 })
 
-watch(record, (value) => {
-  // 同一周期的文字和频率草稿只在首次打开时初始化。
+watch(record, (value, previous) => {
+  // 新建议只刷新尚未修改或打开确认窗的草稿。
   if (!value) return
-  drafts[value.cycle_id] ??= createReviewDraft(value)
-  if (pending.value) void readFrequencyRange()
+  const current = drafts[value.cycle_id]
+  const nextRevision = value.model_review_suggestion?.revision ?? null
+  if (
+    !current ||
+    (pending.value &&
+      current.modelRevision !== nextRevision &&
+      !current.textEdited &&
+      !current.frequencyEdited &&
+      !evidenceSelectionEdited.value &&
+      !confirmVisible.value)
+  ) {
+    drafts[value.cycle_id] = createReviewDraft(value)
+    selectedEvidenceImageIds.value = []
+  }
+  if (pending.value && previous?.cycle_id !== value.cycle_id) void readFrequencyRange()
 })
 
 /** 读取本次编辑使用的频率闭区间。 */
@@ -843,9 +1029,13 @@ function openReviewConfirmation() {
     return
   }
   confirmItems.value = buildReviewItems(draft.value)
-  confirmTextEdited.value = draft.value.textEdited
+  confirmWritesText.value = draft.value.textEdited || Boolean(draft.value.modelRevision)
+  confirmMock.value = draft.value.modelId === 'mock'
+  confirmCycleId.value = record.value.cycle_id
   confirmSelectedImageIds.value = [...selectedEvidenceImageIds.value]
+  confirmEvidenceCount.value = evidenceCount.value ?? 0
   confirmFrequencyText.value = draft.value.frequencyText
+  confirmWritesFrequency.value = confirmFrequencyText.value === '' || needsFrequencyRange.value
   confirmVisible.value = true
 }
 
@@ -856,22 +1046,11 @@ function openReviewConfirmation() {
  */
 async function completeReview() {
   if (!record.value || !pending.value || saving.value || !confirmVisible.value) return
-  // 提交前再完整校验一次位数，草稿不合格时不发送请求。
-  if (!reviewIsValid.value) {
-    confirmVisible.value = false
-    return
-  }
-  const id = record.value.cycle_id
+  const id = confirmCycleId.value
   const currentDetail = detailSequence
   const reviewedItems = confirmItems.value
   const selectedImageIds = [...confirmSelectedImageIds.value]
   const frequency = confirmFrequencyText.value
-  const submitFrequency = frequency === '' || needsFrequencyRange.value
-  if (!selectedImageIds.length) {
-    confirmVisible.value = false
-    saveError.value = '请至少选择一张留存证据图片。'
-    return
-  }
   confirmVisible.value = false
   saving.value = true
   saveError.value = ''
@@ -881,9 +1060,9 @@ async function completeReview() {
     const result = await api<ReviewResult>(`/records/${encodeURIComponent(id)}/review`, {
       method: 'POST',
       body: JSON.stringify({
-        reviewed_items: confirmTextEdited.value ? reviewedItems : undefined,
+        reviewed_items: confirmWritesText.value ? reviewedItems : undefined,
         selected_image_ids: selectedImageIds,
-        reviewed_frequency_hz: submitFrequency ? frequency || null : undefined,
+        reviewed_frequency_hz: confirmWritesFrequency.value ? frequency || null : undefined,
       }),
     })
     const cleanupPending = result?.cleanup_pending === true
@@ -934,6 +1113,28 @@ async function retryCleanup() {
 function updateEvidenceStatus(status: { count: number | null; state: string }) {
   evidenceCount.value = status.count
   evidenceState.value = status.state
+}
+
+// 人工选图优先，同一建议版的目录结果才可自动预勾选。
+function updateEvidenceSelection(imageIds: string[]) {
+  evidenceSelectionEdited.value = true
+  selectedEvidenceImageIds.value = imageIds
+}
+
+function updateRecommendedSelection({
+  revision,
+  imageIds,
+}: {
+  revision: string
+  imageIds: string[]
+}) {
+  if (
+    !evidenceSelectionEdited.value &&
+    !confirmVisible.value &&
+    revision === draft.value?.modelRevision
+  ) {
+    selectedEvidenceImageIds.value = imageIds
+  }
 }
 
 /** 更新当前周期的频率截图，截图清空时关闭原图弹窗。 */
@@ -1018,6 +1219,40 @@ async function copyOcrText() {
               {{ tag.label }}
             </ElTag>
           </div>
+          <div class="model-review-toolbar">
+            <ElButton
+              size="small"
+              type="primary"
+              :loading="startPending"
+              :disabled="pageSelectionLocked || !checkedRecords.length"
+              @click="startSelectedReview"
+              >大模型复核</ElButton
+            >
+            <ElButton
+              size="small"
+              :disabled="pageSelectionLocked || !checkedRecords.length"
+              @click="requestBatchPreview"
+              >转为已复核</ElButton
+            >
+            <span v-if="checkedRecords.length" aria-live="polite"
+              >已选 {{ checkedRecords.length }} 条</span
+            >
+            <ElButton
+              text
+              size="small"
+              class="model-review-schedule"
+              @click="router?.push('/configuration')"
+            >
+              {{ reviewScheduleLabel }}
+            </ElButton>
+          </div>
+          <ElAlert
+            v-if="startError"
+            :title="startError"
+            type="error"
+            :closable="false"
+            role="alert"
+          />
         </template>
       </RecordFilters>
 
@@ -1065,6 +1300,31 @@ async function copyOcrText() {
             aria-label="周期记录表"
             @row-click="handleRowClick"
           >
+            <ElTableColumn width="46" align="center" class-name="history-page-selection">
+              <template #header>
+                <ElCheckbox
+                  aria-label="全选当前页待复核记录"
+                  :model-value="
+                    selectableRecords.length > 0 &&
+                    checkedRecords.length === selectableRecords.length
+                  "
+                  :indeterminate="
+                    checkedRecords.length > 0 && checkedRecords.length < selectableRecords.length
+                  "
+                  :disabled="pageSelectionLocked || !selectableRecords.length"
+                  @change="selectPageRecords(Boolean($event))"
+                />
+              </template>
+              <template #default="{ row: item }">
+                <ElCheckbox
+                  :aria-label="`勾选周期 ${item.cycle_id}`"
+                  :model-value="selectedPageIds.includes(item.cycle_id)"
+                  :disabled="pageSelectionLocked || reviewStatus(item) !== 'pending'"
+                  @click.stop
+                  @change="selectPageRecord(item.cycle_id, Boolean($event))"
+                />
+              </template>
+            </ElTableColumn>
             <ElTableColumn label="序号" width="68" class-name="history-row-number">
               <template #default="{ $index }">{{
                 ((data?.page ?? 1) - 1) * (data?.page_size ?? tablePageSize) + $index + 1
@@ -1144,6 +1404,31 @@ async function copyOcrText() {
                     </span>
                   </template>
                 </div>
+                <div v-if="item.model_review_suggestion" class="history-model-summary">
+                  <strong>{{
+                    item.model_review_suggestion.model_id === 'mock' ? '模拟预审' : '模型预审'
+                  }}</strong>
+                  <span
+                    class="mono"
+                    :title="
+                      item.model_review_suggestion.items
+                        .map((entry: ReviewItem) => entry.text)
+                        .join('、')
+                    "
+                    >{{
+                      item.model_review_suggestion.items
+                        .map((entry: ReviewItem) => entry.text)
+                        .join('、')
+                    }}</span
+                  >
+                </div>
+                <div
+                  v-else-if="item.model_review_error"
+                  class="history-model-summary is-error"
+                  :title="item.model_review_error"
+                >
+                  预审失败：{{ item.model_review_error }}
+                </div>
                 <div
                   v-if="applied.include_backup_text && !stale && item.matched_backup_lines?.length"
                   class="history-backup-hit"
@@ -1173,15 +1458,21 @@ async function copyOcrText() {
                 <ElTag
                   disable-transitions
                   :type="
-                    reviewStatus(item) === 'normal'
-                      ? 'success'
-                      : reviewStatus(item) === 'pending'
-                        ? 'warning'
-                        : 'primary'
+                    item.model_review_suggestion
+                      ? 'primary'
+                      : reviewStatus(item) === 'normal'
+                        ? 'success'
+                        : reviewStatus(item) === 'pending'
+                          ? 'warning'
+                          : 'primary'
                   "
                   effect="light"
                 >
-                  {{ reviewLabels[reviewStatus(item)] }}
+                  {{
+                    reviewLabels[
+                      item.model_review_suggestion ? 'model_reviewed' : reviewStatus(item)
+                    ]
+                  }}
                 </ElTag>
               </template>
             </ElTableColumn>
@@ -1318,13 +1609,16 @@ async function copyOcrText() {
             :key="`${record.cycle_id}-${record.reviewed_at || 'pending'}-${record.evidence_cleanup_pending || false}-${record.evidence_cleanup_failed_count || 0}`"
             :cycle-id="record.cycle_id"
             :selectable="Boolean(pending) && !saving"
+            :suggestion-revision="pending ? draft?.modelRevision : null"
             :shortcuts-active="
               !frequencyPreviewVisible &&
               !frequencyFocused &&
               !confirmVisible &&
               !editConfirmVisible
             "
-            v-model:selected-image-ids="selectedEvidenceImageIds"
+            :selected-image-ids="selectedEvidenceImageIds"
+            @update:selected-image-ids="updateEvidenceSelection"
+            @recommended="updateRecommendedSelection"
             @status="updateEvidenceStatus"
             @frequency-image="updateFrequencyImage"
             compact
@@ -1529,6 +1823,23 @@ async function copyOcrText() {
               </template>
             </div>
           </section>
+
+          <section
+            v-if="pending && draft?.modelRevision"
+            class="history-original-ocr"
+            aria-label="原 OCR 对照"
+          >
+            <span>{{ draft.modelId === 'mock' ? '模拟预审' : '模型预审' }} · 原 OCR 对照</span>
+            <pre class="mono">{{
+              formatCategorizedLines(record.recognized_lines, record.recognized_items)
+            }}</pre>
+          </section>
+          <ElAlert
+            v-if="pending && record.model_review_error"
+            type="warning"
+            :closable="false"
+            :title="`预审失败：${record.model_review_error}`"
+          />
 
           <!-- 3. 醒目警告通栏：待复核时高辨识度呈现复核原因。 -->
           <section
@@ -2183,7 +2494,7 @@ async function copyOcrText() {
       <div class="review-confirm-counters">
         <div class="review-confirm-counter">
           <span>本周期图片</span>
-          <strong>{{ evidenceCount ?? 0 }}<small>张</small></strong>
+          <strong>{{ confirmEvidenceCount }}<small>张</small></strong>
         </div>
         <div class="review-confirm-counter keep">
           <span>保留图片</span>
@@ -2191,12 +2502,20 @@ async function copyOcrText() {
         </div>
         <div class="review-confirm-counter drop">
           <span>删除图片</span>
-          <strong
-            >{{ Math.max(0, (evidenceCount || 0) - confirmSelectedImageIds.length)
-            }}<small>张</small></strong
-          >
+          <strong>{{ confirmDeleteCount }}<small>张</small></strong>
         </div>
       </div>
+      <div v-if="confirmVisible" class="review-confirm-thumbnails" aria-label="即将保留的证据图片">
+        <AuthenticatedImage
+          v-for="(imageId, index) in confirmSelectedImageIds"
+          :key="imageId"
+          :path="`/records/${encodeURIComponent(confirmCycleId)}/images/${encodeURIComponent(imageId)}?thumbnail=true`"
+          :alt="`留存证据图 ${index + 1}`"
+        />
+      </div>
+      <p v-if="confirmMock" class="review-confirm-empty-text">
+        模拟预审文字确认后将写入正式复核结果。
+      </p>
       <div class="review-confirm-frequency" :class="{ 'is-empty': confirmFrequencyText === '' }">
         <div class="review-confirm-frequency-row">
           <span class="review-confirm-frequency-label">本次最终频率</span>
@@ -2216,19 +2535,101 @@ async function copyOcrText() {
         <ElIcon :size="18"><WarningFilled /></ElIcon>
         <span>全部文字为空，确认后将无法通过文字搜索此记录。</span>
       </div>
-      <p v-if="evidenceCount === confirmSelectedImageIds.length" class="review-confirm-note">
+      <p v-if="!confirmDeleteCount" class="review-confirm-note">
         <ElIcon :size="15"><CircleCheckFilled /></ElIcon>
         <span>本次将保留全部证据图片，不会删除图片。</span>
       </p>
       <template #footer>
         <ElButton @click="confirmVisible = false">取消</ElButton>
         <ElButton
-          :type="evidenceCount === confirmSelectedImageIds.length ? 'primary' : 'danger'"
+          :type="confirmDeleteCount ? 'danger' : 'primary'"
           :disabled="saving || !confirmSelectedImageIds.length"
           @click="completeReview"
         >
-          {{ evidenceCount === confirmSelectedImageIds.length ? '确认完成复核' : '确认完成并删除' }}
+          {{ confirmDeleteCount ? '确认完成并删除' : '确认完成复核' }}
         </ElButton>
+      </template>
+    </ElDialog>
+
+    <ElDialog
+      v-model="batchVisible"
+      :title="batchResult ? '批量复核结果' : '确认批量转为已复核？'"
+      width="min(600px, calc(100vw - 40px))"
+      append-to-body
+      align-center
+      :close-on-click-modal="!batchSaving"
+      :close-on-press-escape="!batchSaving"
+      :show-close="!batchSaving"
+      class="history-review-confirmation"
+    >
+      <p v-if="batchPreview.loading.value" role="status">正在核对预审建议和证据图…</p>
+      <p v-else-if="batchPreview.error.value" role="alert">{{ batchPreview.error.value }}</p>
+      <p v-if="batchError" role="alert">{{ batchError }}</p>
+      <template v-if="batchResult">
+        <p role="status">
+          成功 {{ batchSummary.succeeded }} 条，跳过 {{ batchSummary.skipped.length }} 条，失败
+          {{ batchSummary.failed.length }} 条，实际删除 {{ batchSummary.deleted }} 张。
+        </p>
+        <p v-if="batchSummary.waiting.length">
+          已结案，清理待重试 {{ batchSummary.waiting.length }} 条。
+        </p>
+        <ul class="batch-review-issues">
+          <li v-for="entry in batchSummary.skipped" :key="entry.cycle_id">
+            {{ entry.cycle_id }} · 跳过：{{ entry.reason }}
+          </li>
+          <li v-for="entry in batchSummary.failed" :key="entry.cycle_id">
+            {{ entry.cycle_id }} · 失败：{{ entry.reason }}
+          </li>
+          <li v-for="entry in batchSummary.waiting" :key="entry.cycle_id">
+            {{ entry.cycle_id }} · 已结案，清理待重试（{{ entry.cleanup_failed_count ?? 0 }} 张）
+          </li>
+        </ul>
+      </template>
+      <template v-else-if="batchPreview.data.value">
+        <div v-if="batchPreview.data.value.entries.length" class="review-confirm-warning">
+          <ElIcon :size="20"><WarningFilled /></ElIcon>
+          <span>确认后将按预审建议保存文字和留存图片，未选中的皮带图将永久删除。</span>
+        </div>
+        <div class="review-confirm-counters">
+          <div class="review-confirm-counter">
+            <span>待转换</span
+            ><strong>{{ batchPreview.data.value.entries.length }}<small>条</small></strong>
+          </div>
+          <div class="review-confirm-counter keep">
+            <span>保留皮带图</span
+            ><strong>{{ batchPreview.data.value.retained_count }}<small>张</small></strong>
+          </div>
+          <div class="review-confirm-counter drop">
+            <span>预计永久删除</span
+            ><strong>{{ batchPreview.data.value.delete_count }}<small>张</small></strong>
+          </div>
+        </div>
+        <p v-if="batchMock">模拟预审文字确认后将写入正式复核结果。</p>
+        <p>
+          缺少实际 8 位文字 {{ batchPreview.data.value.missing_eight_count }} 条，频率将留空
+          {{ batchPreview.data.value.missing_frequency_count }} 条。
+        </p>
+        <p v-if="batchPreview.data.value.skipped.length">
+          跳过 {{ batchPreview.data.value.skipped.length }} 条。
+        </p>
+        <ul v-if="batchPreview.data.value.skipped.length" class="batch-review-issues">
+          <li v-for="entry in batchPreview.data.value.skipped" :key="entry.cycle_id">
+            {{ entry.cycle_id }} · {{ entry.reason }}
+          </li>
+        </ul>
+      </template>
+      <template #footer>
+        <ElButton :disabled="batchSaving" @click="batchVisible = false">{{
+          batchResult ? '关闭' : '取消'
+        }}</ElButton>
+        <ElButton
+          v-if="!batchResult"
+          type="danger"
+          :loading="batchSaving"
+          :disabled="!batchPreview.data.value?.entries.length || batchPreview.loading.value"
+          @click="confirmBatchReview"
+          >确认批量结案</ElButton
+        >
       </template>
     </ElDialog>
   </div>
@@ -2239,6 +2640,24 @@ async function copyOcrText() {
 .history-applied-tags {
   padding: 6px 0 0;
   border-top: 1px solid var(--mist-border-soft);
+}
+
+.model-review-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 0 0;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+}
+
+.model-review-toolbar .el-button + .el-button {
+  margin-left: 0;
+}
+
+.model-review-toolbar .model-review-schedule {
+  margin-left: auto;
 }
 
 .history-results {
@@ -2323,6 +2742,43 @@ async function copyOcrText() {
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
+}
+
+.history-model-summary {
+  display: flex;
+  gap: 6px;
+  color: var(--el-color-primary-dark-2);
+  font-size: 12px;
+  line-height: 16px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.history-model-summary strong {
+  flex: none;
+}
+
+.history-model-summary .mono {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.history-model-summary.is-error {
+  display: block;
+  color: var(--el-color-warning-dark-2);
+}
+
+.history-original-ocr {
+  padding: 8px 16px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+}
+
+.history-original-ocr pre {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .history-backup-hit {
@@ -3391,6 +3847,36 @@ async function copyOcrText() {
 
 .review-confirm-counter.drop strong {
   color: var(--el-color-danger);
+}
+
+.review-confirm-thumbnails {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 140px;
+  margin-top: 10px;
+  overflow: auto;
+}
+
+.review-confirm-thumbnails :deep(.authenticated-image) {
+  width: 88px;
+  height: 58px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--el-fill-color-light);
+}
+
+.review-confirm-thumbnails :deep(img) {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.batch-review-issues {
+  max-height: 160px;
+  padding-left: 20px;
+  overflow: auto;
+  overflow-wrap: anywhere;
 }
 
 .review-confirm-frequency {

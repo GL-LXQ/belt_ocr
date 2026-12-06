@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { TopRight, Loading, Link, RefreshRight, VideoPlay, VideoPause } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
 import { api, configureApi, errorText } from './lib/api'
 import {
   connectRuntime,
@@ -13,6 +14,10 @@ import {
   applySnapshot,
   monitoringRequestPending,
   controlMonitoring,
+  runtimeStopDialog,
+  openRuntimeStop,
+  dismissRuntimeStop,
+  confirmRuntimeStop,
 } from './composables/useRuntime'
 import type {
   BackendStatus,
@@ -33,19 +38,22 @@ const overviewLayout = computed(() => ready.value && route.path === '/overview')
 const cameraDebugLayout = computed(() => ready.value && route.path === '/camera-debug')
 const configurationLayout = computed(() => ready.value && route.path === '/configuration')
 const fullViewportLayout = computed(() => overviewLayout.value || cameraDebugLayout.value)
-const stopDialog = ref(false)
-const monitoringAction = ref<'start' | 'stop' | null>(null)
+const stopPending = computed(() => runtimeStopDialog.value?.phase === 'pending')
+const stoppingMonitoring = computed(
+  () =>
+    (stopPending.value && runtimeStopDialog.value?.target === 'monitoring') ||
+    runtime.value?.status === 'stopping',
+)
 const monitoringTransition = computed(
   () =>
     monitoringRequestPending.value ||
     runtime.value?.status === 'starting' ||
-    runtime.value?.status === 'stopping',
+    stoppingMonitoring.value,
 )
 const startingMonitoring = computed(
-  () => monitoringAction.value === 'start' || runtime.value?.status === 'starting',
-)
-const stoppingMonitoring = computed(
-  () => monitoringAction.value === 'stop' || runtime.value?.status === 'stopping',
+  () =>
+    !stoppingMonitoring.value &&
+    (monitoringRequestPending.value || runtime.value?.status === 'starting'),
 )
 const showStopButton = computed(
   () => (Boolean(runtime.value?.running) && !startingMonitoring.value) || stoppingMonitoring.value,
@@ -57,14 +65,30 @@ const monitoringControlDisabled = computed(
     connection.value !== 'connected' ||
     Boolean(runtime.value?.cleanup_failed),
 )
-async function requestMonitoring(action: 'start' | 'stop') {
-  if (monitoringControlDisabled.value) return
-  monitoringAction.value = action
-  try {
-    await controlMonitoring(action)
-  } finally {
-    monitoringAction.value = null
-  }
+function requestMonitoring() {
+  if (!monitoringControlDisabled.value) void controlMonitoring('start')
+}
+const modelJob = computed(() => runtime.value?.model_review)
+const modelJobPercent = computed(() => {
+  const job = modelJob.value
+  return job?.total ? Math.min(100, Math.floor((job.processed * 100) / job.total)) : 0
+})
+const stopTargetLabel = computed(() =>
+  runtimeStopDialog.value?.target === 'monitoring' ? '监测' : '大模型复核',
+)
+const stopTitle = computed(() => {
+  const dialog = runtimeStopDialog.value
+  if (!dialog) return ''
+  if (dialog.phase === 'pending') return `正在停止${stopTargetLabel.value}`
+  if (dialog.phase === 'failed') return `${stopTargetLabel.value}状态`
+  if (dialog.conflict) return `${stopTargetLabel.value}正在进行中，是否立即停止${stopTargetLabel.value}？`
+  return dialog.target === 'monitoring' ? '停止现场监测？' : '停止大模型复核？'
+})
+
+/** 停止完成后反馈已经释放资源。 */
+async function confirmStop() {
+  const label = stopTargetLabel.value
+  if (await confirmRuntimeStop()) ElMessage.success(`${label}已停止。`)
 }
 const gpuMemoryEnabled = computed(() => ready.value && connection.value === 'connected')
 const loading = ref(true)
@@ -315,8 +339,8 @@ onMounted(async () => {
         initializationController = null
         initializing = false
         loading.value = false
+        if (runtimeStopDialog.value?.phase === 'confirm') dismissRuntimeStop()
         disconnectRuntime({ clearSnapshot: true })
-        stopDialog.value = false
         stopDiskStatusPolling()
         ready.value = false
         startupError.value = event.payload.message
@@ -340,6 +364,7 @@ onBeforeUnmount(() => {
   initializationController = null
   unlisten?.()
   disconnectRuntime()
+  dismissRuntimeStop()
 })
 </script>
 <template>
@@ -388,7 +413,7 @@ onBeforeUnmount(() => {
             :loading="stoppingMonitoring"
             :aria-busy="stoppingMonitoring"
             :disabled="monitoringControlDisabled"
-            @click="stopDialog = true"
+            @click="openRuntimeStop('monitoring')"
           >
             <ElIcon :size="13"><VideoPause /></ElIcon
             >{{ stoppingMonitoring ? '正在停止' : '停止监测' }}
@@ -401,12 +426,38 @@ onBeforeUnmount(() => {
             :loading="startingMonitoring"
             :aria-busy="startingMonitoring"
             :disabled="monitoringControlDisabled"
-            @click="requestMonitoring('start')"
+            @click="requestMonitoring"
           >
             <ElIcon :size="13"><VideoPlay /></ElIcon
             >{{ startingMonitoring ? '正在启动' : '启动监测' }}
           </ElButton>
         </span>
+        <div v-if="ready && modelJob && modelJob.status !== 'idle'" class="model-review-control">
+          <span class="model-review-count" aria-live="polite">
+            {{
+              modelJob.status === 'cleanup_failed'
+                ? '大模型复核清理失败'
+                : `大模型复核 ${modelJob.processed} / ${modelJob.total}`
+            }}
+          </span>
+          <ElProgress
+            v-if="modelJob.status !== 'cleanup_failed'"
+            :percentage="modelJob.status === 'stopping' ? 100 : modelJobPercent"
+            :indeterminate="modelJob.status === 'stopping'"
+            :show-text="false"
+            :stroke-width="4"
+            aria-label="大模型复核进度"
+          />
+          <ElButton
+            v-if="modelJob.status !== 'cleanup_failed'"
+            size="small"
+            class="model-review-stop-btn"
+            :loading="modelJob.status === 'stopping'"
+            :disabled="modelJob.status === 'stopping' || stopPending || connection !== 'connected'"
+            @click="openRuntimeStop('model_review')"
+            >{{ modelJob.status === 'stopping' ? '正在停止' : '停止' }}</ElButton
+          >
+        </div>
         <AbnormalNotifications />
         <span class="connection-status" :class="`is-${connectionState}`"
           ><span class="status-dot" aria-hidden="true" />{{
@@ -485,27 +536,37 @@ onBeforeUnmount(() => {
       append-to-body
       destroy-on-close
       align-center
-      :model-value="stopDialog"
-      title="停止现场监测？"
-      @update:model-value="stopDialog = $event"
+      :model-value="runtimeStopDialog !== null"
+      :title="stopTitle"
+      :close-on-click-modal="!stopPending"
+      :close-on-press-escape="!stopPending"
+      :show-close="!stopPending"
+      @update:model-value="!$event && dismissRuntimeStop()"
     >
-      <p class="dialog-description">
-        系统将先完成周期收尾并释放相机、频率仪与 IO 连接。请等待停止状态确认。
-      </p>
-      <div class="dialog-actions">
-        <ElButton @click="stopDialog = false">继续监测</ElButton>
-        <ElButton
-          type="danger"
-          @click="
-            () => {
-              stopDialog = false
-              void requestMonitoring('stop')
-            }
-          "
-        >
-          停止监测
-        </ElButton>
-      </div>
+      <template v-if="runtimeStopDialog?.phase === 'pending'">
+        <p class="dialog-description" role="status">
+          正在等待{{ stopTargetLabel }}退出并释放资源。
+        </p>
+        <ElProgress :percentage="100" :indeterminate="true" :show-text="false" />
+      </template>
+      <template v-else-if="runtimeStopDialog?.phase === 'failed'">
+        <ElAlert type="warning" :closable="false" :title="runtimeStopDialog.message" />
+        <div class="dialog-actions"><ElButton @click="dismissRuntimeStop">关闭</ElButton></div>
+      </template>
+      <template v-else-if="runtimeStopDialog">
+        <p class="dialog-description">
+          {{
+            runtimeStopDialog.target === 'monitoring'
+              ? '系统将先完成周期收尾并释放相机、频率仪与 IO 连接。'
+              : '系统将取消当前预审并等待资源释放。'
+          }}
+          <template v-if="runtimeStopDialog.conflict">停止后请再次发起原操作。</template>
+        </p>
+        <div class="dialog-actions">
+          <ElButton @click="dismissRuntimeStop">继续{{ stopTargetLabel }}</ElButton>
+          <ElButton type="danger" @click="confirmStop">停止{{ stopTargetLabel }}</ElButton>
+        </div>
+      </template>
     </ElDialog>
     <ElAlert
       v-if="backendStatus.phase === 'stopping'"
@@ -520,6 +581,19 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.model-review-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.model-review-control .el-progress {
+  width: 36px;
+}
+.model-review-count {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 /* 数据总览页占满全站浅色顶栏下方阳光车间 3D 视口。 */
 .overview-workspace {
   height: calc(100dvh - 48px);

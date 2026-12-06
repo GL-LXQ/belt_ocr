@@ -61,9 +61,28 @@ export interface RuntimeCycle {
   finish_time: string | null
   errors: string[]
 }
+export interface ModelReviewJob {
+  job_id: string | null
+  status: 'idle' | 'running' | 'stopping' | 'cleanup_failed'
+  source: 'manual' | 'automatic' | null
+  total: number
+  processed: number
+  succeeded: number
+  failed: number
+  skipped: number
+  error: string
+}
+export interface ModelReviewSettings {
+  auto_enabled: boolean
+  start_time: string
+  end_time: string
+}
 export interface Snapshot {
   abnormal_events_revision?: number
   abnormal_events_latest_id?: number
+  model_review?: ModelReviewJob
+  model_review_settings?: ModelReviewSettings
+  model_review_revision?: number
   io_status?: 'connected' | 'disconnected' | null
   status: 'stopped' | 'starting' | 'running' | 'stopping' | 'failed'
   running: boolean
@@ -78,6 +97,32 @@ export interface Snapshot {
 export interface ReviewItem {
   category: 'long' | '>8' | '8' | '3' | '2'
   text: string
+}
+export interface ModelReviewSuggestion {
+  revision: string
+  items: ReviewItem[]
+  retained_filenames: string[]
+  model_id: string
+}
+export interface ModelReviewEntry {
+  cycle_id: string
+  revision: string
+}
+export interface ModelReviewPreview {
+  entries: ModelReviewEntry[]
+  skipped: { cycle_id: string; reason: string }[]
+  retained_count: number
+  delete_count: number
+  missing_eight_count: number
+  missing_frequency_count: number
+}
+export interface ModelReviewConfirmation extends Partial<ReviewResult> {
+  cycle_id: string
+  status: 'succeeded' | 'skipped' | 'failed'
+  reason?: string
+}
+export interface ModelReviewConfirmResult {
+  entries: ModelReviewConfirmation[]
 }
 export interface FrequencyRange {
   minimum_frequency_hz: string
@@ -103,6 +148,8 @@ export interface CycleRecord {
   reviewed_at: string | null
   reviewed_lines: string[] | null
   reviewed_items?: ReviewItem[] | null
+  model_review_suggestion?: ModelReviewSuggestion | null
+  model_review_error?: string | null
   retained_evidence_filenames?: string[] | null
   evidence_cleanup_pending?: boolean
   evidence_cleanup_failed_count?: number
@@ -187,6 +234,8 @@ export interface EvidenceImage {
 }
 export interface EvidencePage {
   relative_directory?: string | null
+  recommended_image_ids?: string[]
+  suggestion_revision?: string | null
   images: EvidenceImage[]
   frequency_image: EvidenceImage | null
   state: string

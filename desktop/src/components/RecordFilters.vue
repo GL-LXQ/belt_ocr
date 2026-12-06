@@ -37,6 +37,7 @@ function isInvalidSearchText(text: string): boolean {
 const statusSegments = [
   { value: '', label: '全部', tone: 'all' },
   { value: 'pending', label: '待复核', tone: 'pending' },
+  { value: 'model_reviewed', label: '模型已预审', tone: 'reviewed' },
   { value: 'reviewed', label: '已复核', tone: 'reviewed' },
   { value: 'normal', label: '正常', tone: 'normal' },
 ] as const

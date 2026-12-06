@@ -35,6 +35,7 @@ const props = withDefaults(
     detail?: boolean
     shortcutsActive?: boolean
     selectable?: boolean
+    suggestionRevision?: string | null
     selectedImageIds?: string[]
   }>(),
   { active: true, compact: false, detail: false, shortcutsActive: true },
@@ -42,6 +43,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   'update:selectedImageIds': [imageIds: string[]]
   status: [status: { count: number | null; state: string }]
+  recommended: [selection: { revision: string; imageIds: string[] }]
   'frequency-image': [image: EvidenceImage | null]
 }>()
 const request = useRequest<EvidencePage>()
@@ -79,7 +81,7 @@ const native = isTauri()
  */
 async function load(target = page.value, index = 0) {
   // 检查当前预览是否可用，并设置目标页和图片位置。
-  const cycleId = props.cycleId
+  const { cycleId, suggestionRevision } = props
   if (!props.active || !viewActive.value || !cycleId) return
   page.value = target
   selected.value = index
@@ -89,10 +91,14 @@ async function load(target = page.value, index = 0) {
   emit('frequency-image', null)
 
   // 清空旧列表后读取新页，过期请求不会更新当前预览。
+  const position = `page=${target}&page_size=${pageSize.value}`
+  const suggestion = suggestionRevision
+    ? `&suggestion_revision=${encodeURIComponent(suggestionRevision)}`
+    : ''
   const result = await request.run(
     (signal) =>
       api<EvidencePage>(
-        `/records/${encodeURIComponent(cycleId)}/evidence?page=${target}&page_size=${pageSize.value}`,
+        `/records/${encodeURIComponent(cycleId)}/evidence?${position}${suggestion}`,
         { signal },
       ),
     true,
@@ -103,12 +109,19 @@ async function load(target = page.value, index = 0) {
     !result ||
     data.value !== result ||
     cycleId !== props.cycleId ||
+    suggestionRevision !== props.suggestionRevision ||
     !props.active ||
     !viewActive.value
   )
     return
   emit('status', { count: result.count, state: result.state })
   emit('frequency-image', result.frequency_image ?? null)
+  if (suggestionRevision && result.suggestion_revision === suggestionRevision) {
+    emit('recommended', {
+      revision: suggestionRevision,
+      imageIds: result.recommended_image_ids ?? [],
+    })
+  }
 
   // 向前跨页时选中上一页最后一张图片。
   if (index < 0) selected.value = Math.max(0, result.images.length - 1)
@@ -332,9 +345,9 @@ function closeExpanded(open: boolean) {
   if (page.value !== 1 || !data.value) void load(1)
 }
 
-// 切换周期或显示状态时取消旧请求，重新准备第一页预览。
+// 切换周期、建议版本或显示状态时重新准备第一页预览。
 watch(
-  () => [props.cycleId, props.active],
+  () => [props.cycleId, props.active, props.suggestionRevision],
   () => {
     request.cancel()
     folderSequence++
