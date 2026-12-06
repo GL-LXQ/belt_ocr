@@ -943,10 +943,16 @@ class CycleRecordRepo:
         parameters = []
         if review_status == "normal":
             conditions.append("record.needs_review = 0")
-        elif review_status in ("pending", "model_reviewed"):
-            conditions.append("record.needs_review = 1 AND record.reviewed_at IS NULL")
-            if review_status == "model_reviewed":
-                conditions.append("record.model_review_suggestion IS NOT NULL")
+        elif review_status == "pending":
+            conditions.append(
+                "record.needs_review = 1 AND record.reviewed_at IS NULL "
+                "AND record.model_review_suggestion IS NULL"
+            )
+        elif review_status == "model_reviewed":
+            conditions.append(
+                "record.needs_review = 1 AND record.reviewed_at IS NULL "
+                "AND record.model_review_suggestion IS NOT NULL"
+            )
         elif review_status == "reviewed":
             conditions.append(
                 "record.needs_review = 1 AND record.reviewed_at IS NOT NULL"
@@ -1121,6 +1127,7 @@ class CycleRecordRepo:
                         count_row = connection.execute(
                             "SELECT COUNT(*) FROM cycle_records "
                             "WHERE needs_review = 1 AND reviewed_at IS NULL "
+                            "AND model_review_suggestion IS NULL "
                             "AND finish_time >= ? AND finish_time < ?",
                             (today_start_time, end_time),
                         ).fetchone()
@@ -1130,7 +1137,9 @@ class CycleRecordRepo:
                     for machine_id in missing_ids:
                         row = connection.execute(
                             "SELECT cycle_id, finish_time, final_frequency_hz, recognized_lines, "
-                            "reviewed_lines, needs_review, reviewed_at FROM cycle_records "
+                            "reviewed_lines, needs_review, reviewed_at, "
+                            "model_review_suggestion IS NOT NULL AS model_reviewed "
+                            "FROM cycle_records "
                             "WHERE machine_id = ? AND finish_time < ? "
                             "ORDER BY finish_time DESC, cycle_id DESC LIMIT 1",
                             (machine_id, end_time),
@@ -1170,6 +1179,7 @@ class CycleRecordRepo:
                 "reviewed_items": reviewed_items,
                 "needs_review": bool(row["needs_review"]),
                 "reviewed_at": row["reviewed_at"],
+                "model_reviewed": bool(row["model_reviewed"]),
             }
 
         return buckets, latest, today_pending_review_count
@@ -1211,6 +1221,7 @@ class CycleRecordRepo:
                         SUM(
                             CASE
                                 WHEN needs_review = 1 AND reviewed_at IS NULL
+                                    AND model_review_suggestion IS NULL
                                 THEN 1
                                 ELSE 0
                             END

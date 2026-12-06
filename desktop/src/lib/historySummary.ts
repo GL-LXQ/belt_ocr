@@ -149,20 +149,15 @@ function buildOriginalSearchHit(
 }
 
 // 生成模型已预审记录的悬停说明，保留模型建议与原 OCR 对照。
-function buildSuggestionTooltip(
-  modelId: string,
-  suggestionLines: string[],
-  originalLines: string[],
-): string {
-  const label = modelId === 'mock' ? '模拟预审' : '模型预审'
+function buildSuggestionTooltip(suggestionLines: string[], originalLines: string[]): string {
   const suggestionText = suggestionLines.join(' · ') || '--'
   const cleanedOriginal = originalLines.map((line) => line.trim()).filter(Boolean)
   const sameAsOriginal =
     cleanedOriginal.length === suggestionLines.length &&
     cleanedOriginal.every((line, index) => line === suggestionLines[index])
-  if (sameAsOriginal) return `${label}：${suggestionText}`
+  if (sameAsOriginal) return `模型预审：${suggestionText}`
   const originalText = cleanedOriginal.length ? cleanedOriginal.join(' · ') : '无'
-  return `${label}：${suggestionText}\n原 OCR：${originalText}`
+  return `模型预审：${suggestionText}\n原 OCR：${originalText}`
 }
 
 /**
@@ -198,9 +193,7 @@ export function buildRecordSummary(record: CycleRecord, search?: HistorySearch):
     missingLabels: [],
     plainText: '--',
     plainSegments: [],
-    tooltip: suggestion
-      ? buildSuggestionTooltip(suggestion.model_id, lines, originalLines)
-      : lines.join('\n'),
+    tooltip: suggestion ? buildSuggestionTooltip(lines, originalLines) : lines.join('\n'),
     highlightSearch: !suggestion,
     originalSearchHit: suggestion
       ? buildOriginalSearchHit(originalLines, originalItems, search)

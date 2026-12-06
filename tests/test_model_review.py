@@ -63,13 +63,20 @@ def add_cycle(
 async def test_mock_results_and_search_only_change_after_human_confirmation(archive):
     database, records, reviews = archive
     record = add_cycle(database, "blank-ocr", frequency_image=True)
+    record_day = datetime.fromisoformat(record.finish_time).astimezone().date()
+    summary_now = datetime.fromisoformat(record.finish_time) + timedelta(seconds=1)
+    assert records.list_records(review_status="pending")["total"] == 1
+    assert records.get_daily_summary(record_day)["pending_review_count"] == 1
+    assert records.get_overview_summary("today", now=summary_now)["today_pending_review_count"] == 1
     assert await reviews.review_cycle(record.cycle_id, Event()) == "succeeded"
     current = records.get_record(record.cycle_id)["record"]
     assert current["reviewed_lines"] is None and current["reviewed_at"] is None
     assert current["model_review_suggestion"]["items"] == [{"category": "long", "text": "MOCK00001"}]
     assert (record.evidence_directory / "2.jpg").is_file()
-    assert records.list_records(review_status="pending")["total"] == 1
+    assert records.list_records(review_status="pending")["total"] == 0
     assert records.list_records(review_status="model_reviewed")["total"] == 1
+    assert records.get_daily_summary(record_day)["pending_review_count"] == 0
+    assert records.get_overview_summary("today", now=summary_now)["today_pending_review_count"] == 0
     assert records.list_records(text_query="MOCK00001")["total"] == 0
 
     preview = reviews.confirmation_preview([record.cycle_id])
@@ -100,6 +107,8 @@ async def test_failed_rerun_is_not_an_auto_candidate_and_new_revision_is_unique(
     failed = records.get_record(record.cycle_id)["record"]
     assert failed["model_review_suggestion"] is None
     assert "没有可读取" in failed["model_review_error"]
+    assert records.list_records(review_status="pending")["total"] == 1
+    assert records.list_records(review_status="model_reviewed")["total"] == 0
     assert record.cycle_id not in reviews.list_candidates()
 
     (record.evidence_directory / "1.jpg").write_bytes(b"belt")

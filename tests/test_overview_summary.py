@@ -308,10 +308,21 @@ def test_overview_latest_record_includes_review_fields_and_today_pending_count(s
     assert latest_b["reviewed_items"] is None
     assert latest_b["needs_review"] is True
     assert latest_b["reviewed_at"] is None
+    assert latest_b["model_reviewed"] is False
 
     latest_c = summary["slots"][2]["latest_record"]
     assert latest_c["reviewed_lines"] == []
     assert latest_c["reviewed_items"] == []
     assert latest_c["needs_review"] is False
     assert latest_c["reviewed_at"] is None
+    assert latest_c["model_reviewed"] is False
     assert latest_c["final_frequency_hz"] is None
+
+    # 待复核记录写入模型预审建议后，总览单机标记与今日待复核计数同步排除。
+    from threading import Event
+
+    suggestion = json.dumps({"revision": "rev-1", "model_id": "mock", "items": []}, ensure_ascii=False)
+    assert repo.save_model_review("today-pending", suggestion, None, Event())
+    after_model = service.get_overview_summary("week", datetime(2026, 4, 2, 12, 0))
+    assert after_model["today_pending_review_count"] == 0
+    assert after_model["slots"][1]["latest_record"]["model_reviewed"] is True

@@ -82,7 +82,7 @@ describe('historySummary 历史摘要与详情分槽', () => {
       displaySerial: '7000007B',
       highlightSearch: false,
       originalSearchHit: null,
-      tooltip: '模拟预审：ACCEPTSEVENTH · 7000007B\n原 OCR：ORIGINALB01 · 7000001A',
+      tooltip: '模型预审：ACCEPTSEVENTH · 7000007B\n原 OCR：ORIGINALB01 · 7000001A',
     })
 
     const search = createHistorySearch({

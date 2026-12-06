@@ -99,7 +99,6 @@ interface ReviewDraft {
   frequencyEdited: boolean
   textEdited: boolean
   modelRevision: string | null
-  modelId: string | null
 }
 
 const drafts = reactive<Record<string, ReviewDraft>>({})
@@ -112,7 +111,6 @@ const cleanupRetrying = ref(false)
 const confirmVisible = ref(false)
 const confirmItems = ref<ReviewItem[]>([])
 const confirmWritesText = ref(false)
-const confirmMock = ref(false)
 const confirmCycleId = ref('')
 const confirmSelectedImageIds = ref<string[]>([])
 const confirmEvidenceCount = ref(0)
@@ -138,9 +136,6 @@ const frequencyPreviewVisible = ref(false)
 const copyError = ref('')
 const copyMessage = ref('')
 const copying = ref(false)
-const ocrCopyError = ref('')
-const ocrCopyMessage = ref('')
-const ocrCopying = ref(false)
 const draft = computed(() => drafts[selectedId.value])
 const reviewAttempted = ref(false)
 const pending = computed(() => record.value && reviewStatus(record.value) === 'pending')
@@ -271,7 +266,7 @@ function getCellSegments(text: string, category: 'long' | '8', highlightSearch: 
 // 统一收口列表状态标签的文案、配色与悬停说明。
 function getStatusTag(item: CycleRecord): {
   label: string
-  type: 'primary' | 'success' | 'warning' | 'danger'
+  type: 'primary' | 'success' | 'warning'
   title?: string
 } {
   const status = reviewStatus(item)
@@ -279,17 +274,7 @@ function getStatusTag(item: CycleRecord): {
     return {
       label: reviewLabels.model_reviewed,
       type: 'primary',
-      title:
-        item.model_review_suggestion.model_id === 'mock'
-          ? '模拟预审建议，待人工确认'
-          : '模型预审建议，待人工确认',
-    }
-  }
-  if (status === 'pending' && item.model_review_error) {
-    return {
-      label: '预审失败',
-      type: 'danger',
-      title: `预审失败：${item.model_review_error}`,
+      title: '模型预审建议，待人工确认',
     }
   }
   if (status === 'normal') return { label: reviewLabels.normal, type: 'success' }
@@ -316,7 +301,6 @@ const batchPreview = useRequest<ModelReviewPreview>()
 const batchResult = ref<ModelReviewConfirmResult | null>(null)
 const batchSaving = ref(false)
 const batchError = ref('')
-const batchMock = ref(false)
 const reviewScheduleLabel = computed(() => {
   const settings = runtime.value?.model_review_settings
   if (!settings) return '自动预审 · 未读取'
@@ -524,6 +508,15 @@ const detailReadonlyView = computed(() => {
   }
 })
 
+// 统一文字结果卡的标题文案。
+const detailTextCardTitle = computed(() => {
+  if (pending.value && draft.value?.modelRevision) return '模型预审结果'
+  if (pending.value) return '人工复核文字'
+  if (editingRecord.value) return '编辑文字'
+  if (detailReadonlyView.value.isReviewed) return '人工最终结果'
+  return 'OCR 识别结果'
+})
+
 function getTextLengthLabel(length: string) {
   return textLengthOptions.find((option) => option.value === length)?.label ?? `${length} 位`
 }
@@ -582,7 +575,6 @@ async function requestBatchPreview() {
   const rows = checkedRecords.value
   batchError.value = ''
   batchResult.value = null
-  batchMock.value = rows.some((row) => row.model_review_suggestion?.model_id === 'mock')
   batchVisible.value = true
   await batchPreview.run(
     (signal) =>
@@ -698,7 +690,6 @@ function createReviewDraft(record: CycleRecord): ReviewDraft {
     frequencyEdited: false,
     textEdited: false,
     modelRevision: suggestion?.revision ?? null,
-    modelId: suggestion?.model_id ?? null,
   }
   const activeItems =
     suggestion?.items ??
@@ -892,9 +883,6 @@ watch(selectedId, (id) => {
   copyError.value = ''
   copyMessage.value = ''
   copying.value = false
-  ocrCopyError.value = ''
-  ocrCopyMessage.value = ''
-  ocrCopying.value = false
   detail.cancel()
   detail.data.value = null
   updateFrequencyImage(null)
@@ -1087,7 +1075,6 @@ function openReviewConfirmation() {
   }
   confirmItems.value = buildReviewItems(draft.value)
   confirmWritesText.value = draft.value.textEdited || Boolean(draft.value.modelRevision)
-  confirmMock.value = draft.value.modelId === 'mock'
   confirmCycleId.value = record.value.cycle_id
   confirmSelectedImageIds.value = [...selectedEvidenceImageIds.value]
   confirmEvidenceCount.value = evidenceCount.value ?? 0
@@ -1218,22 +1205,6 @@ async function copyCycleId() {
     if (currentCopy === copySequence) copyError.value = `无法复制：${errorText(failure)}`
   } finally {
     if (currentCopy === copySequence) copying.value = false
-  }
-}
-
-/** 复制当前周期的原始 OCR 文字。 */
-async function copyOcrText() {
-  if (!record.value || ocrCopying.value) return
-  ocrCopying.value = true
-  ocrCopyMessage.value = ''
-  ocrCopyError.value = ''
-  try {
-    await navigator.clipboard.writeText(record.value.recognized_lines.join('\n'))
-    ocrCopyMessage.value = 'OCR 原文已复制。'
-  } catch (failure) {
-    ocrCopyError.value = `无法复制：${errorText(failure)}`
-  } finally {
-    ocrCopying.value = false
   }
 }
 </script>
@@ -1665,14 +1636,71 @@ async function copyOcrText() {
             </template>
           </EvidenceViewer>
 
-          <!-- 2. 中段通栏仪器抬头：机台、状态、时间/耗时、复制原文与原位频率区。 -->
-          <section
-            class="history-detail-summary history-telemetry-strip"
-            :class="{ 'history-frequency-editor': Boolean(draft && (pending || editingRecord)) }"
-            aria-label="周期概况"
-          >
-            <div class="history-telemetry-row">
-              <div class="history-telemetry-left">
+          <!-- 2. 浅灰画布卡片区：周期概况、文字/模型预审结果、最终频率、更多信息。 -->
+          <div class="history-detail-body">
+            <!-- 状态与保存反馈提示。 -->
+            <div
+              v-if="
+                detail.loading.value ||
+                detail.error.value ||
+                saveMessage ||
+                copyError ||
+                cleanupError ||
+                record.evidence_cleanup_pending
+              "
+              class="history-detail-notices"
+            >
+              <p v-if="detail.loading.value" class="record-update-feedback" role="status">
+                <ElIcon class="is-loading" :size="14" aria-hidden="true"><Loading /></ElIcon
+                >正在更新记录详情
+              </p>
+              <ElAlert
+                type="error"
+                :closable="false"
+                v-if="detail.error.value"
+                role="alert"
+                :title="`详情更新失败，显示上次读取结果：${detail.error.value}`"
+              >
+                <ElButton text size="small" @click="readDetail">重新读取</ElButton>
+              </ElAlert>
+              <ElAlert
+                type="success"
+                :closable="false"
+                show-icon
+                v-if="saveMessage"
+                role="status"
+                :title="saveMessage"
+              />
+              <ElAlert
+                type="error"
+                :closable="false"
+                v-if="copyError"
+                role="alert"
+                :title="copyError"
+              />
+              <ElAlert
+                v-if="cleanupError || record.evidence_cleanup_pending"
+                type="warning"
+                :closable="false"
+                show-icon
+                class="history-cleanup-warning"
+                role="alert"
+                :title="cleanupWarning"
+              >
+                <ElButton
+                  text
+                  :loading="cleanupRetrying"
+                  :disabled="cleanupRetrying"
+                  @click="retryCleanup"
+                >
+                  重新清理
+                </ElButton>
+              </ElAlert>
+            </div>
+
+            <!-- 卡片 1：周期概况（机台、状态、起止时间与内嵌复核原因）。 -->
+            <section class="history-detail-card history-detail-summary" aria-label="周期概况">
+              <div class="history-summary-row">
                 <div class="history-telemetry-title">
                   <div class="history-detail-metric">
                     <span class="sr-only">机器编号</span>
@@ -1707,20 +1735,442 @@ async function copyOcrText() {
                 </div>
               </div>
 
-              <div class="history-telemetry-right">
-                <button
-                  type="button"
-                  class="history-copy-ocr-btn"
-                  :disabled="ocrCopying"
-                  @click="copyOcrText"
+              <div
+                v-if="record.needs_review"
+                class="history-alert-strip"
+                :class="{ 'is-readonly': !pending }"
+              >
+                <span class="history-alert-badge" aria-hidden="true">!</span>
+                <p
+                  class="history-detail-reason"
+                  :title="`复核原因：${record.review_reason || '--'}`"
                 >
-                  {{ ocrCopyMessage ? '已复制原文' : '复制原文' }}
-                </button>
-                <span class="history-strip-sep" aria-hidden="true" />
-                <div class="history-detail-metric history-detail-metric-freq">
-                  <span class="sr-only">最终频率</span>
+                  <span>{{ record.review_reason || '--' }}</span>
+                </p>
+              </div>
+            </section>
 
-                  <!-- 编辑态（待复核 / 事后编辑）：原位等宽输入框紧贴表屏缩略图。 -->
+            <!-- 卡片 2：文字结果 / 模型预审结果（编辑态）。 -->
+            <section
+              v-if="(pending || editingRecord) && draft"
+              class="history-detail-card history-review-card history-codes-section"
+              :class="{ 'is-model-suggested': Boolean(pending && draft.modelRevision) }"
+            >
+              <div class="history-card-header">
+                <h3 class="history-card-title">{{ detailTextCardTitle }}</h3>
+              </div>
+
+              <div
+                class="history-review-editor"
+                role="group"
+                :aria-label="pending ? '人工复核' : '编辑记录'"
+                :aria-busy="saving"
+              >
+                <div class="history-codes-grid">
+                  <div class="history-codes-left">
+                    <div class="history-slot-line">
+                      <label
+                        class="history-slot-key mono"
+                        :class="{ 'is-warn': !draft.longText.trim() }"
+                        for="history-review-long-text"
+                        >&gt;8</label
+                      >
+                      <div class="history-slot-control-col">
+                        <div class="history-slot-control-row">
+                          <ElInput
+                            id="history-review-long-text"
+                            v-model="draft.longText"
+                            @update:model-value="draft.textEdited = true"
+                            aria-label=">8位文字"
+                            class="history-mono-input history-input-full"
+                            :class="{
+                              'history-review-invalid': Boolean(reviewErrors.longText),
+                              'is-missing': !draft.longText.trim(),
+                              'is-edited':
+                                Boolean(draft.longText.trim()) &&
+                                draft.longText !== detailOriginalSlots.longText,
+                            }"
+                            :disabled="saving"
+                            placeholder="缺失"
+                            spellcheck="false"
+                          >
+                            <template v-if="reviewErrors.longText" #suffix>
+                              <ElIcon class="history-review-invalid-icon"><WarningFilled /></ElIcon>
+                            </template>
+                          </ElInput>
+                          <span v-if="!draft.longText.trim()" class="history-inline-warn-badge"
+                            >缺失</span
+                          >
+                          <span
+                            v-else-if="draft.longText !== detailOriginalSlots.longText"
+                            class="history-inline-old mono"
+                            >{{ detailOriginalSlots.longText || '原缺失' }}</span
+                          >
+                        </div>
+                        <p v-if="reviewErrors.longText" class="history-review-error" role="alert">
+                          {{ reviewErrors.longText }}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div class="history-slot-line">
+                      <label
+                        class="history-slot-key mono"
+                        :class="{ 'is-warn': !draft.threeText.trim() }"
+                        for="history-review-three-text"
+                        >3位</label
+                      >
+                      <div class="history-slot-control-col">
+                        <div class="history-slot-control-row">
+                          <ElInput
+                            id="history-review-three-text"
+                            :model-value="draft.threeText"
+                            @update:model-value="
+                              ((draft.threeText = $event.slice(0, 3)), (draft.textEdited = true))
+                            "
+                            aria-label="3位文字"
+                            maxlength="3"
+                            class="history-mono-input history-input-short"
+                            :class="{
+                              'history-review-invalid': Boolean(reviewErrors.threeText),
+                              'is-missing': !draft.threeText.trim(),
+                              'is-edited':
+                                Boolean(draft.threeText.trim()) &&
+                                draft.threeText !== detailOriginalSlots.code3,
+                            }"
+                            :disabled="saving"
+                            placeholder="缺失"
+                            spellcheck="false"
+                          >
+                            <template v-if="reviewErrors.threeText" #suffix>
+                              <ElIcon class="history-review-invalid-icon"><WarningFilled /></ElIcon>
+                            </template>
+                          </ElInput>
+                          <span v-if="!draft.threeText.trim()" class="history-inline-warn-badge"
+                            >缺失</span
+                          >
+                          <span
+                            v-else-if="draft.threeText !== detailOriginalSlots.code3"
+                            class="history-inline-old mono"
+                            >{{ detailOriginalSlots.code3 || '原缺失' }}</span
+                          >
+                        </div>
+                        <p v-if="reviewErrors.threeText" class="history-review-error" role="alert">
+                          {{ reviewErrors.threeText }}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div class="history-slot-line">
+                      <label
+                        class="history-slot-key mono"
+                        :class="{ 'is-warn': !draft.twoText.trim() }"
+                        for="history-review-two-text"
+                        >2位</label
+                      >
+                      <div class="history-slot-control-col">
+                        <div class="history-slot-control-row">
+                          <ElInput
+                            id="history-review-two-text"
+                            :model-value="draft.twoText"
+                            @update:model-value="
+                              ((draft.twoText = $event.slice(0, 2)), (draft.textEdited = true))
+                            "
+                            aria-label="2位文字"
+                            maxlength="2"
+                            class="history-mono-input history-input-short"
+                            :class="{
+                              'history-review-invalid': Boolean(reviewErrors.twoText),
+                              'is-missing': !draft.twoText.trim(),
+                              'is-edited':
+                                Boolean(draft.twoText.trim()) &&
+                                draft.twoText !== detailOriginalSlots.code2,
+                            }"
+                            :disabled="saving"
+                            placeholder="缺失"
+                            spellcheck="false"
+                          >
+                            <template v-if="reviewErrors.twoText" #suffix>
+                              <ElIcon class="history-review-invalid-icon"><WarningFilled /></ElIcon>
+                            </template>
+                          </ElInput>
+                          <span v-if="!draft.twoText.trim()" class="history-inline-warn-badge"
+                            >缺失</span
+                          >
+                          <span
+                            v-else-if="draft.twoText !== detailOriginalSlots.code2"
+                            class="history-inline-old mono"
+                            >{{ detailOriginalSlots.code2 || '原缺失' }}</span
+                          >
+                        </div>
+                        <p v-if="reviewErrors.twoText" class="history-review-error" role="alert">
+                          {{ reviewErrors.twoText }}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="history-codes-right">
+                    <div class="history-serial-layout">
+                      <span
+                        class="history-slot-key mono"
+                        :class="{ 'is-warn': draft.eightTexts.every((item) => !item.trim()) }"
+                        >8位</span
+                      >
+                      <div class="history-serial-grid">
+                        <div
+                          v-for="(eightText, index) in draft.eightTexts"
+                          :key="index"
+                          class="history-serial-cell-wrap"
+                        >
+                          <div class="history-serial-cell">
+                            <ElInput
+                              :model-value="draft.eightTexts[index]"
+                              @update:model-value="
+                                ((draft.eightTexts[index] = $event.slice(0, 8)),
+                                (draft.textEdited = true))
+                              "
+                              aria-label="8位文字"
+                              maxlength="8"
+                              class="history-mono-input"
+                              :class="{
+                                'history-review-invalid': Boolean(reviewErrors.eightTexts[index]),
+                                'is-missing':
+                                  draft.eightTexts.every((item) => !item.trim()) && index === 0,
+                                'is-edited':
+                                  Boolean(eightText.trim()) &&
+                                  eightText !== (detailOriginalSlots.serials[index] ?? ''),
+                              }"
+                              :disabled="saving"
+                              placeholder="8位"
+                              spellcheck="false"
+                            >
+                              <template v-if="reviewErrors.eightTexts[index]" #suffix>
+                                <ElIcon class="history-review-invalid-icon"
+                                  ><WarningFilled
+                                /></ElIcon>
+                              </template>
+                            </ElInput>
+                            <button
+                              v-if="draft.eightTexts.length > 1"
+                              class="history-review-remove"
+                              type="button"
+                              aria-label="删除该条8位文字"
+                              :disabled="saving"
+                              @click="removeEightTextRow(index)"
+                            >
+                              <ElIcon :size="12"><Close /></ElIcon>
+                            </button>
+                          </div>
+                          <p
+                            v-if="reviewErrors.eightTexts[index]"
+                            class="history-review-error"
+                            role="alert"
+                          >
+                            {{ reviewErrors.eightTexts[index] }}
+                          </p>
+                        </div>
+
+                        <button
+                          v-if="draft.eightTexts.length < 10"
+                          class="history-review-add"
+                          type="button"
+                          aria-label="新增8位文字"
+                          title="新增 8 位"
+                          :disabled="saving"
+                          @click="addEightTextRow"
+                        >
+                          <ElIcon :size="15"><Plus /></ElIcon>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 模型预审记录在卡片底部以子框保留原 OCR 对照。 -->
+                <div
+                  v-if="pending && draft.modelRevision"
+                  class="history-original-ocr"
+                  aria-label="原 OCR 对照"
+                  :title="formatCategorizedLines(record.recognized_lines, record.recognized_items)"
+                >
+                  <span class="history-original-ocr-label">原 OCR 对照</span>
+                  <span class="history-original-ocr-value mono">{{
+                    formatCategorizedLines(record.recognized_lines, record.recognized_items).replace(
+                      /\n+/g,
+                      ' · ',
+                    )
+                  }}</span>
+                </div>
+
+                <div
+                  v-if="reviewSummary || saveError || (pending && !evidenceReady)"
+                  class="history-review-alerts"
+                >
+                  <ElAlert
+                    v-if="reviewSummary"
+                    class="history-review-summary"
+                    type="info"
+                    :closable="false"
+                    show-icon
+                    :title="reviewSummary"
+                  />
+                  <ElAlert
+                    type="error"
+                    :closable="false"
+                    v-if="saveError"
+                    role="alert"
+                    :title="saveError"
+                  />
+                  <p v-if="pending && !evidenceReady" class="muted">
+                    证据图片列表尚未成功加载或没有可选择的图片，无法完成复核。
+                  </p>
+                </div>
+              </div>
+            </section>
+
+            <!-- 卡片 2：文字结果（只读态：已复核 / 正常）。 -->
+            <section
+              v-else
+              class="history-detail-card history-codes-section"
+              :class="
+                detailReadonlyView.isReviewed ? 'history-final-result' : 'history-original-result'
+              "
+              :aria-label="detailReadonlyView.isReviewed ? '人工最终结果' : 'OCR 识别结果'"
+            >
+              <div class="history-card-header">
+                <h3 class="history-card-title">{{ detailTextCardTitle }}</h3>
+              </div>
+
+              <div v-if="detailReadonlyView.plainOnly" class="history-readonly-plain">
+                <HistorySearchText
+                  v-for="(line, lineIndex) in detailReadonlyView.plainLines"
+                  :key="lineIndex"
+                  class="history-read-code mono"
+                  :class="{ 'is-changed': detailReadonlyView.isReviewed }"
+                  :segments="textSearch.splitText(line, 'plain')"
+                />
+              </div>
+
+              <div
+                v-else-if="
+                  detailReadonlyView.isReviewed &&
+                  !detailReadonlyView.hasOriginalText &&
+                  !detailReadonlyView.longText &&
+                  !detailReadonlyView.code3 &&
+                  !detailReadonlyView.code2 &&
+                  !detailReadonlyView.serials.length
+                "
+                class="history-readonly-empty"
+              >
+                --
+              </div>
+
+              <div v-else class="history-codes-grid">
+                <div class="history-codes-left">
+                  <div class="history-slot-line">
+                    <span class="history-slot-key mono">&gt;8</span>
+                    <div class="history-read-line">
+                      <HistorySearchText
+                        class="history-read-main mono"
+                        :class="{
+                          'is-changed': detailReadonlyView.longChanged,
+                          'is-empty': !detailReadonlyView.longText,
+                        }"
+                        :segments="textSearch.splitText(detailReadonlyView.longText || '—', 'long')"
+                      />
+                      <span v-if="detailReadonlyView.longChanged" class="history-inline-old mono">
+                        {{ detailReadonlyView.longOld || '原缺失' }}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div class="history-slot-line">
+                    <span class="history-slot-key mono">3位</span>
+                    <div class="history-read-line">
+                      <HistorySearchText
+                        class="history-read-code mono"
+                        :class="{
+                          'is-changed': detailReadonlyView.code3Changed,
+                          'is-empty': !detailReadonlyView.code3,
+                        }"
+                        :segments="textSearch.splitText(detailReadonlyView.code3 || '—', '3')"
+                      />
+                      <span v-if="detailReadonlyView.code3Changed" class="history-inline-old mono">
+                        {{ detailReadonlyView.code3Old || '原缺失' }}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div class="history-slot-line">
+                    <span class="history-slot-key mono">2位</span>
+                    <div class="history-read-line">
+                      <HistorySearchText
+                        class="history-read-code mono"
+                        :class="{
+                          'is-changed': detailReadonlyView.code2Changed,
+                          'is-empty': !detailReadonlyView.code2,
+                        }"
+                        :segments="textSearch.splitText(detailReadonlyView.code2 || '—', '2')"
+                      />
+                      <span v-if="detailReadonlyView.code2Changed" class="history-inline-old mono">
+                        {{ detailReadonlyView.code2Old || '原缺失' }}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="history-codes-right">
+                  <div class="history-serial-layout">
+                    <span class="history-slot-key mono">8位</span>
+                    <div v-if="detailReadonlyView.serials.length" class="history-read-serial-grid">
+                      <div
+                        v-for="(entry, index) in detailReadonlyView.serials"
+                        :key="index"
+                        class="history-read-serial-cell mono"
+                      >
+                        <HistorySearchText
+                          :class="{ 'is-changed': entry.changed }"
+                          :segments="textSearch.splitText(entry.text, '8')"
+                        />
+                        <span v-if="entry.changed" class="history-inline-old">{{
+                          entry.oldText || '原缺失'
+                        }}</span>
+                      </div>
+                    </div>
+                    <div v-else class="history-read-line">
+                      <span class="history-read-code is-empty mono">—</span>
+                      <span
+                        v-for="(oldSerial, index) in detailReadonlyView.clearedSerials"
+                        :key="index"
+                        class="history-inline-old mono"
+                      >
+                        {{ oldSerial }}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div
+                v-if="record.reviewed_lines === null && record.backup_lines?.length"
+                class="history-backup-lines"
+              >
+                <span>备用检索文字</span>
+                <span v-for="line in record.backup_lines" :key="line" class="mono">{{ line }}</span>
+              </div>
+            </section>
+
+            <!-- 卡片 3：最终频率（独立成卡，承载读数/编辑、频率截图与原值对照）。 -->
+            <section
+              class="history-detail-card history-frequency-card"
+              :class="{ 'history-frequency-editor': Boolean(draft && (pending || editingRecord)) }"
+              aria-label="最终频率"
+            >
+              <div class="history-detail-metric history-detail-metric-freq">
+                <span class="history-card-title">最终频率</span>
+                <div class="history-frequency-controls">
+                  <!-- 编辑态（待复核 / 事后编辑）：等宽输入框紧贴表屏缩略图。 -->
                   <template v-if="draft && (pending || editingRecord)">
                     <div class="history-frequency-inline">
                       <label class="sr-only" for="history-frequency-input">人工复核频率</label>
@@ -1808,574 +2258,87 @@ async function copyOcrText() {
                   </template>
                 </div>
               </div>
-            </div>
 
-            <!-- 仅在校验报错或范围读取状态变化时展开的极细状态行。 -->
-            <div
-              v-if="draft && (pending || editingRecord) && hasFrequencyFeedback"
-              class="history-frequency-feedback"
-            >
-              <span
-                v-if="frequencyError"
-                id="history-frequency-error"
-                class="history-review-error"
-                role="alert"
-              >
-                <ElIcon :size="13" aria-hidden="true"><WarningFilled /></ElIcon>
-                <span>{{ frequencyError }}</span>
-              </span>
-              <span
-                v-if="frequencyRange.loading.value"
-                class="history-frequency-status"
-                role="status"
-              >
-                <ElIcon class="is-loading" :size="12" aria-hidden="true"><Loading /></ElIcon>
-                <span>正在读取有效频率范围…</span>
-              </span>
-              <template v-else-if="frequencyRange.error.value">
-                <span class="history-review-error" role="alert">
-                  <ElIcon :size="13" aria-hidden="true"><WarningFilled /></ElIcon>
-                  <span>频率范围读取失败：{{ frequencyRange.error.value }}</span>
-                </span>
-                <ElButton
-                  text
-                  type="primary"
-                  size="small"
-                  class="history-frequency-retry-btn"
-                  @click="readFrequencyRange"
-                >
-                  重新读取频率范围
-                </ElButton>
-              </template>
-            </div>
-          </section>
-
-          <section
-            v-if="pending && draft?.modelRevision"
-            class="history-original-ocr"
-            aria-label="原 OCR 对照"
-            :title="formatCategorizedLines(record.recognized_lines, record.recognized_items)"
-          >
-            <span class="history-original-ocr-badge">{{
-              draft.modelId === 'mock' ? '模拟预审' : '模型预审'
-            }}</span>
-            <span class="history-original-ocr-label">原 OCR</span>
-            <span class="history-original-ocr-value mono">{{
-              formatCategorizedLines(record.recognized_lines, record.recognized_items).replace(
-                /\n+/g,
-                ' · ',
-              )
-            }}</span>
-          </section>
-          <section
-            v-if="pending && record.model_review_error"
-            class="history-model-error-strip"
-            role="alert"
-            :title="`预审失败：${record.model_review_error}`"
-          >
-            <ElIcon :size="15" aria-hidden="true"><WarningFilled /></ElIcon>
-            <span>预审失败：{{ record.model_review_error }}</span>
-          </section>
-
-          <!-- 3. 醒目警告通栏：待复核时高辨识度呈现复核原因。 -->
-          <section
-            v-if="record.needs_review"
-            class="history-alert-strip"
-            :class="{ 'is-readonly': !pending }"
-          >
-            <span class="history-alert-badge" aria-hidden="true">!</span>
-            <p class="history-detail-reason" :title="`复核原因：${record.review_reason || '--'}`">
-              <span>{{ record.review_reason || '--' }}</span>
-            </p>
-          </section>
-
-          <!-- 状态与保存反馈提示。 -->
-          <div
-            v-if="
-              detail.loading.value ||
-              detail.error.value ||
-              saveMessage ||
-              copyError ||
-              ocrCopyError ||
-              cleanupError ||
-              record.evidence_cleanup_pending
-            "
-            class="history-detail-notices"
-          >
-            <p v-if="detail.loading.value" class="record-update-feedback" role="status">
-              <ElIcon class="is-loading" :size="14" aria-hidden="true"><Loading /></ElIcon
-              >正在更新记录详情
-            </p>
-            <ElAlert
-              type="error"
-              :closable="false"
-              v-if="detail.error.value"
-              role="alert"
-              :title="`详情更新失败，显示上次读取结果：${detail.error.value}`"
-            >
-              <ElButton text size="small" @click="readDetail">重新读取</ElButton>
-            </ElAlert>
-            <ElAlert
-              type="success"
-              :closable="false"
-              show-icon
-              v-if="saveMessage"
-              role="status"
-              :title="saveMessage"
-            />
-            <ElAlert
-              type="error"
-              :closable="false"
-              v-if="copyError"
-              role="alert"
-              :title="copyError"
-            />
-            <p v-if="ocrCopyError" class="history-copy-error" role="alert">
-              {{ ocrCopyError }}
-            </p>
-            <ElAlert
-              v-if="cleanupError || record.evidence_cleanup_pending"
-              type="warning"
-              :closable="false"
-              show-icon
-              class="history-cleanup-warning"
-              role="alert"
-              :title="cleanupWarning"
-            >
-              <ElButton
-                text
-                :loading="cleanupRetrying"
-                :disabled="cleanupRetrying"
-                @click="retryCleanup"
-              >
-                重新清理
-              </ElButton>
-            </ElAlert>
-          </div>
-
-          <!-- 4. 下方对称「左三单值 · 右双列 8 位」字符矩阵。 -->
-          <section
-            v-if="(pending || editingRecord) && draft"
-            class="history-review-card history-codes-section"
-          >
-            <div
-              class="history-review-editor"
-              role="group"
-              :aria-label="pending ? '人工复核' : '编辑记录'"
-              :aria-busy="saving"
-            >
-              <div class="history-codes-grid">
-                <div class="history-codes-left">
-                  <div class="history-slot-line">
-                    <label
-                      class="history-slot-key mono"
-                      :class="{ 'is-warn': !draft.longText.trim() }"
-                      for="history-review-long-text"
-                      >&gt;8</label
-                    >
-                    <div class="history-slot-control-col">
-                      <div class="history-slot-control-row">
-                        <ElInput
-                          id="history-review-long-text"
-                          v-model="draft.longText"
-                          @update:model-value="draft.textEdited = true"
-                          aria-label=">8位文字"
-                          class="history-mono-input history-input-full"
-                          :class="{
-                            'history-review-invalid': Boolean(reviewErrors.longText),
-                            'is-missing': !draft.longText.trim(),
-                            'is-edited':
-                              Boolean(draft.longText.trim()) &&
-                              draft.longText !== detailOriginalSlots.longText,
-                          }"
-                          :disabled="saving"
-                          placeholder="缺失"
-                          spellcheck="false"
-                        >
-                          <template v-if="reviewErrors.longText" #suffix>
-                            <ElIcon class="history-review-invalid-icon"><WarningFilled /></ElIcon>
-                          </template>
-                        </ElInput>
-                        <span v-if="!draft.longText.trim()" class="history-inline-warn-badge"
-                          >缺失</span
-                        >
-                        <span
-                          v-else-if="draft.longText !== detailOriginalSlots.longText"
-                          class="history-inline-old mono"
-                          >{{ detailOriginalSlots.longText || '原缺失' }}</span
-                        >
-                      </div>
-                      <p v-if="reviewErrors.longText" class="history-review-error" role="alert">
-                        {{ reviewErrors.longText }}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div class="history-slot-line">
-                    <label
-                      class="history-slot-key mono"
-                      :class="{ 'is-warn': !draft.threeText.trim() }"
-                      for="history-review-three-text"
-                      >3位</label
-                    >
-                    <div class="history-slot-control-col">
-                      <div class="history-slot-control-row">
-                        <ElInput
-                          id="history-review-three-text"
-                          :model-value="draft.threeText"
-                          @update:model-value="
-                            ((draft.threeText = $event.slice(0, 3)), (draft.textEdited = true))
-                          "
-                          aria-label="3位文字"
-                          maxlength="3"
-                          class="history-mono-input history-input-short"
-                          :class="{
-                            'history-review-invalid': Boolean(reviewErrors.threeText),
-                            'is-missing': !draft.threeText.trim(),
-                            'is-edited':
-                              Boolean(draft.threeText.trim()) &&
-                              draft.threeText !== detailOriginalSlots.code3,
-                          }"
-                          :disabled="saving"
-                          placeholder="缺失"
-                          spellcheck="false"
-                        >
-                          <template v-if="reviewErrors.threeText" #suffix>
-                            <ElIcon class="history-review-invalid-icon"><WarningFilled /></ElIcon>
-                          </template>
-                        </ElInput>
-                        <span v-if="!draft.threeText.trim()" class="history-inline-warn-badge"
-                          >缺失</span
-                        >
-                        <span
-                          v-else-if="draft.threeText !== detailOriginalSlots.code3"
-                          class="history-inline-old mono"
-                          >{{ detailOriginalSlots.code3 || '原缺失' }}</span
-                        >
-                      </div>
-                      <p v-if="reviewErrors.threeText" class="history-review-error" role="alert">
-                        {{ reviewErrors.threeText }}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div class="history-slot-line">
-                    <label
-                      class="history-slot-key mono"
-                      :class="{ 'is-warn': !draft.twoText.trim() }"
-                      for="history-review-two-text"
-                      >2位</label
-                    >
-                    <div class="history-slot-control-col">
-                      <div class="history-slot-control-row">
-                        <ElInput
-                          id="history-review-two-text"
-                          :model-value="draft.twoText"
-                          @update:model-value="
-                            ((draft.twoText = $event.slice(0, 2)), (draft.textEdited = true))
-                          "
-                          aria-label="2位文字"
-                          maxlength="2"
-                          class="history-mono-input history-input-short"
-                          :class="{
-                            'history-review-invalid': Boolean(reviewErrors.twoText),
-                            'is-missing': !draft.twoText.trim(),
-                            'is-edited':
-                              Boolean(draft.twoText.trim()) &&
-                              draft.twoText !== detailOriginalSlots.code2,
-                          }"
-                          :disabled="saving"
-                          placeholder="缺失"
-                          spellcheck="false"
-                        >
-                          <template v-if="reviewErrors.twoText" #suffix>
-                            <ElIcon class="history-review-invalid-icon"><WarningFilled /></ElIcon>
-                          </template>
-                        </ElInput>
-                        <span v-if="!draft.twoText.trim()" class="history-inline-warn-badge"
-                          >缺失</span
-                        >
-                        <span
-                          v-else-if="draft.twoText !== detailOriginalSlots.code2"
-                          class="history-inline-old mono"
-                          >{{ detailOriginalSlots.code2 || '原缺失' }}</span
-                        >
-                      </div>
-                      <p v-if="reviewErrors.twoText" class="history-review-error" role="alert">
-                        {{ reviewErrors.twoText }}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-
-                <div class="history-codes-right">
-                  <div class="history-serial-layout">
-                    <span
-                      class="history-slot-key mono"
-                      :class="{ 'is-warn': draft.eightTexts.every((item) => !item.trim()) }"
-                      >8位</span
-                    >
-                    <div class="history-serial-grid">
-                      <div
-                        v-for="(eightText, index) in draft.eightTexts"
-                        :key="index"
-                        class="history-serial-cell-wrap"
-                      >
-                        <div class="history-serial-cell">
-                          <ElInput
-                            :model-value="draft.eightTexts[index]"
-                            @update:model-value="
-                              ((draft.eightTexts[index] = $event.slice(0, 8)),
-                              (draft.textEdited = true))
-                            "
-                            aria-label="8位文字"
-                            maxlength="8"
-                            class="history-mono-input"
-                            :class="{
-                              'history-review-invalid': Boolean(reviewErrors.eightTexts[index]),
-                              'is-missing':
-                                draft.eightTexts.every((item) => !item.trim()) && index === 0,
-                              'is-edited':
-                                Boolean(eightText.trim()) &&
-                                eightText !== (detailOriginalSlots.serials[index] ?? ''),
-                            }"
-                            :disabled="saving"
-                            placeholder="8位"
-                            spellcheck="false"
-                          >
-                            <template v-if="reviewErrors.eightTexts[index]" #suffix>
-                              <ElIcon class="history-review-invalid-icon"><WarningFilled /></ElIcon>
-                            </template>
-                          </ElInput>
-                          <button
-                            v-if="draft.eightTexts.length > 1"
-                            class="history-review-remove"
-                            type="button"
-                            aria-label="删除该条8位文字"
-                            :disabled="saving"
-                            @click="removeEightTextRow(index)"
-                          >
-                            <ElIcon :size="12"><Close /></ElIcon>
-                          </button>
-                        </div>
-                        <p
-                          v-if="reviewErrors.eightTexts[index]"
-                          class="history-review-error"
-                          role="alert"
-                        >
-                          {{ reviewErrors.eightTexts[index] }}
-                        </p>
-                      </div>
-
-                      <button
-                        v-if="draft.eightTexts.length < 10"
-                        class="history-review-add"
-                        type="button"
-                        aria-label="新增8位文字"
-                        title="新增 8 位"
-                        :disabled="saving"
-                        @click="addEightTextRow"
-                      >
-                        <ElIcon :size="15"><Plus /></ElIcon>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
+              <!-- 仅在校验报错或范围读取状态变化时展开。 -->
               <div
-                v-if="reviewSummary || saveError || (pending && !evidenceReady)"
-                class="history-review-alerts"
+                v-if="draft && (pending || editingRecord) && hasFrequencyFeedback"
+                class="history-frequency-feedback"
               >
-                <ElAlert
-                  v-if="reviewSummary"
-                  class="history-review-summary"
-                  type="info"
-                  :closable="false"
-                  show-icon
-                  :title="reviewSummary"
-                />
-                <ElAlert
-                  type="error"
-                  :closable="false"
-                  v-if="saveError"
+                <span
+                  v-if="frequencyError"
+                  id="history-frequency-error"
+                  class="history-review-error"
                   role="alert"
-                  :title="saveError"
-                />
-                <p v-if="pending && !evidenceReady" class="muted">
-                  证据图片列表尚未成功加载或没有可选择的图片，无法完成复核。
-                </p>
-              </div>
-            </div>
-          </section>
-
-          <!-- 只读态（已复核 / 正常）：同款左三右二对称排版，存在人工修订时行内呈现修改前后差异。 -->
-          <section
-            v-else
-            class="history-codes-section"
-            :class="
-              detailReadonlyView.isReviewed ? 'history-final-result' : 'history-original-result'
-            "
-            :aria-label="detailReadonlyView.isReviewed ? '人工最终结果' : 'OCR 识别结果'"
-          >
-            <div v-if="detailReadonlyView.plainOnly" class="history-readonly-plain">
-              <HistorySearchText
-                v-for="(line, lineIndex) in detailReadonlyView.plainLines"
-                :key="lineIndex"
-                class="history-read-code mono"
-                :class="{ 'is-changed': detailReadonlyView.isReviewed }"
-                :segments="textSearch.splitText(line, 'plain')"
-              />
-            </div>
-
-            <div
-              v-else-if="
-                detailReadonlyView.isReviewed &&
-                !detailReadonlyView.hasOriginalText &&
-                !detailReadonlyView.longText &&
-                !detailReadonlyView.code3 &&
-                !detailReadonlyView.code2 &&
-                !detailReadonlyView.serials.length
-              "
-              class="history-readonly-empty"
-            >
-              --
-            </div>
-
-            <div v-else class="history-codes-grid">
-              <div class="history-codes-left">
-                <div class="history-slot-line">
-                  <span class="history-slot-key mono">&gt;8</span>
-                  <div class="history-read-line">
-                    <HistorySearchText
-                      class="history-read-main mono"
-                      :class="{
-                        'is-changed': detailReadonlyView.longChanged,
-                        'is-empty': !detailReadonlyView.longText,
-                      }"
-                      :segments="textSearch.splitText(detailReadonlyView.longText || '—', 'long')"
-                    />
-                    <span v-if="detailReadonlyView.longChanged" class="history-inline-old mono">
-                      {{ detailReadonlyView.longOld || '原缺失' }}
-                    </span>
-                  </div>
-                </div>
-
-                <div class="history-slot-line">
-                  <span class="history-slot-key mono">3位</span>
-                  <div class="history-read-line">
-                    <HistorySearchText
-                      class="history-read-code mono"
-                      :class="{
-                        'is-changed': detailReadonlyView.code3Changed,
-                        'is-empty': !detailReadonlyView.code3,
-                      }"
-                      :segments="textSearch.splitText(detailReadonlyView.code3 || '—', '3')"
-                    />
-                    <span v-if="detailReadonlyView.code3Changed" class="history-inline-old mono">
-                      {{ detailReadonlyView.code3Old || '原缺失' }}
-                    </span>
-                  </div>
-                </div>
-
-                <div class="history-slot-line">
-                  <span class="history-slot-key mono">2位</span>
-                  <div class="history-read-line">
-                    <HistorySearchText
-                      class="history-read-code mono"
-                      :class="{
-                        'is-changed': detailReadonlyView.code2Changed,
-                        'is-empty': !detailReadonlyView.code2,
-                      }"
-                      :segments="textSearch.splitText(detailReadonlyView.code2 || '—', '2')"
-                    />
-                    <span v-if="detailReadonlyView.code2Changed" class="history-inline-old mono">
-                      {{ detailReadonlyView.code2Old || '原缺失' }}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              <div class="history-codes-right">
-                <div class="history-serial-layout">
-                  <span class="history-slot-key mono">8位</span>
-                  <div v-if="detailReadonlyView.serials.length" class="history-read-serial-grid">
-                    <div
-                      v-for="(entry, index) in detailReadonlyView.serials"
-                      :key="index"
-                      class="history-read-serial-cell mono"
-                    >
-                      <HistorySearchText
-                        :class="{ 'is-changed': entry.changed }"
-                        :segments="textSearch.splitText(entry.text, '8')"
-                      />
-                      <span v-if="entry.changed" class="history-inline-old">{{
-                        entry.oldText || '原缺失'
-                      }}</span>
-                    </div>
-                  </div>
-                  <div v-else class="history-read-line">
-                    <span class="history-read-code is-empty mono">—</span>
-                    <span
-                      v-for="(oldSerial, index) in detailReadonlyView.clearedSerials"
-                      :key="index"
-                      class="history-inline-old mono"
-                    >
-                      {{ oldSerial }}
-                    </span>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div
-              v-if="record.reviewed_lines === null && record.backup_lines?.length"
-              class="history-backup-lines"
-            >
-              <span>备用检索文字</span>
-              <span v-for="line in record.backup_lines" :key="line" class="mono">{{ line }}</span>
-            </div>
-          </section>
-
-          <!-- 底部低存在感折叠档案：完整周期编号、复核时间与证据目录。 -->
-          <div class="history-detail-more-wrap">
-            <ElCollapse class="history-detail-identifiers" aria-label="更多信息">
-              <ElCollapseItem title="更多信息" name="more">
-                <ElDescriptions :column="1" size="small" aria-label="记录信息">
-                  <ElDescriptionsItem label="周期编号">
-                    <div class="history-identifier-value">
-                      <span class="mono">{{ record.cycle_id }}</span>
-                      <ElButton
-                        text
-                        circle
-                        :icon="CopyDocument"
-                        aria-label="复制周期编号"
-                        :loading="copying"
-                        :disabled="copying"
-                        :aria-busy="copying"
-                        @click="copyCycleId"
-                      />
-                    </div>
-                  </ElDescriptionsItem>
-                  <ElDescriptionsItem v-if="record.reviewed_at" label="复核时间">{{
-                    formatDate(record.reviewed_at)
-                  }}</ElDescriptionsItem>
-                  <ElDescriptionsItem label="证据目录">
-                    <div class="history-identifier-value">
-                      <span class="mono">{{ record.evidence_directory || '--' }}</span>
-                    </div>
-                  </ElDescriptionsItem>
-                </ElDescriptions>
-                <ElAlert
-                  type="success"
-                  :closable="false"
-                  show-icon
-                  v-if="copyMessage"
+                >
+                  <ElIcon :size="13" aria-hidden="true"><WarningFilled /></ElIcon>
+                  <span>{{ frequencyError }}</span>
+                </span>
+                <span
+                  v-if="frequencyRange.loading.value"
+                  class="history-frequency-status"
                   role="status"
-                  :title="copyMessage"
-                />
-              </ElCollapseItem>
-            </ElCollapse>
+                >
+                  <ElIcon class="is-loading" :size="12" aria-hidden="true"><Loading /></ElIcon>
+                  <span>正在读取有效频率范围…</span>
+                </span>
+                <template v-else-if="frequencyRange.error.value">
+                  <span class="history-review-error" role="alert">
+                    <ElIcon :size="13" aria-hidden="true"><WarningFilled /></ElIcon>
+                    <span>频率范围读取失败：{{ frequencyRange.error.value }}</span>
+                  </span>
+                  <ElButton
+                    text
+                    type="primary"
+                    size="small"
+                    class="history-frequency-retry-btn"
+                    @click="readFrequencyRange"
+                  >
+                    重新读取频率范围
+                  </ElButton>
+                </template>
+              </div>
+            </section>
+
+            <!-- 卡片 4：底部折叠档案（完整周期编号、复核时间与证据目录）。 -->
+            <div class="history-detail-card history-detail-more-wrap">
+              <ElCollapse class="history-detail-identifiers" aria-label="更多信息">
+                <ElCollapseItem title="更多信息" name="more">
+                  <ElDescriptions :column="1" size="small" aria-label="记录信息">
+                    <ElDescriptionsItem label="周期编号">
+                      <div class="history-identifier-value">
+                        <span class="mono">{{ record.cycle_id }}</span>
+                        <ElButton
+                          text
+                          circle
+                          :icon="CopyDocument"
+                          aria-label="复制周期编号"
+                          :loading="copying"
+                          :disabled="copying"
+                          :aria-busy="copying"
+                          @click="copyCycleId"
+                        />
+                      </div>
+                    </ElDescriptionsItem>
+                    <ElDescriptionsItem v-if="record.reviewed_at" label="复核时间">{{
+                      formatDate(record.reviewed_at)
+                    }}</ElDescriptionsItem>
+                    <ElDescriptionsItem label="证据目录">
+                      <div class="history-identifier-value">
+                        <span class="mono">{{ record.evidence_directory || '--' }}</span>
+                      </div>
+                    </ElDescriptionsItem>
+                  </ElDescriptions>
+                  <ElAlert
+                    type="success"
+                    :closable="false"
+                    show-icon
+                    v-if="copyMessage"
+                    role="status"
+                    :title="copyMessage"
+                  />
+                </ElCollapseItem>
+              </ElCollapse>
+            </div>
           </div>
         </template>
       </div>
@@ -2549,9 +2512,6 @@ async function copyOcrText() {
           :alt="`留存证据图 ${index + 1}`"
         />
       </div>
-      <p v-if="confirmMock" class="review-confirm-empty-text">
-        模拟预审文字确认后将写入正式复核结果。
-      </p>
       <div class="review-confirm-frequency" :class="{ 'is-empty': confirmFrequencyText === '' }">
         <div class="review-confirm-frequency-row">
           <span class="review-confirm-frequency-label">本次最终频率</span>
@@ -2671,9 +2631,6 @@ async function copyOcrText() {
           缺少实际 8 位文字 {{ batchPreview.data.value.missing_eight_count }} 条，频率将留空
           {{ batchPreview.data.value.missing_frequency_count }} 条。
         </div>
-        <p v-if="batchMock" class="batch-review-note">
-          模拟预审文字确认后将写入正式复核结果。
-        </p>
         <template v-if="batchPreview.data.value.skipped.length">
           <p class="batch-review-section-title">
             跳过 {{ batchPreview.data.value.skipped.length }} 条
@@ -2844,53 +2801,31 @@ async function copyOcrText() {
   white-space: nowrap;
 }
 
-/* 模型预审原 OCR 对照与失败提示条，与弹窗其余通栏保持 24px 统一边距。 */
+/* 模型预审卡内的原 OCR 对照子框。 */
 .history-original-ocr {
   display: flex;
   align-items: baseline;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 8px 24px;
-  background: var(--el-color-primary-light-9);
-  border-bottom: 1px solid var(--el-color-primary-light-8);
-  box-shadow: inset 3px 0 0 var(--el-color-primary);
+  margin-top: 4px;
+  padding: 8px 12px;
+  border-radius: 7px;
+  background: var(--mist-surface-subtle);
+  border: 1px solid var(--mist-border-soft);
   font-size: 12px;
   line-height: 1.5;
-}
-
-.history-original-ocr-badge {
-  flex: none;
-  color: var(--el-color-primary-dark-2);
-  font-weight: 600;
 }
 
 .history-original-ocr-label {
   flex: none;
   color: var(--el-text-color-secondary);
+  font-weight: 500;
 }
 
 .history-original-ocr-value {
   min-width: 0;
   color: var(--el-text-color-regular);
   overflow-wrap: anywhere;
-}
-
-.history-model-error-strip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 24px;
-  background: var(--el-color-danger-light-9);
-  border-bottom: 1px solid var(--el-color-danger-light-7);
-  box-shadow: inset 3px 0 0 var(--el-color-danger);
-  color: var(--el-color-danger-dark-2);
-  font-size: 12.5px;
-  line-height: 1.5;
-}
-
-.history-model-error-strip .el-icon {
-  flex: none;
-  color: var(--el-color-danger);
 }
 
 .history-backup-hit {
@@ -2964,11 +2899,11 @@ async function copyOcrText() {
   font-weight: 500;
 }
 
-/* 周期详情弹窗：880px 紧凑宽度、自适应高度，顶部暗房与下方矩阵尽量一屏看全。 */
+/* 周期详情弹窗：880px 紧凑宽度、自适应高度，顶部暗房配下方浅灰画布圆角卡片。 */
 :global(.el-dialog.history-record-dialog) {
   width: min(880px, calc(100vw - 40px));
   height: auto;
-  max-height: min(820px, 90dvh);
+  max-height: min(840px, 90dvh);
   display: flex;
   flex-direction: column;
   gap: 0;
@@ -3006,19 +2941,51 @@ async function copyOcrText() {
   display: flex;
   flex-direction: column;
   gap: 0;
+  background: var(--el-bg-color-page);
   overflow-y: auto;
 }
 
 .history-detail-scroll :deep(.evidence-darkroom-stage) {
-  min-height: 248px;
+  min-height: 236px;
 }
 
 .history-detail-scroll :deep(.evidence-detail-viewer .evidence-detail-canvas) {
-  height: 264px;
+  height: 248px;
 }
 
 .history-detail-scroll > * {
   flex-shrink: 0;
+}
+
+/* 暗房下方浅灰画布与白底圆角卡片容器。 */
+.history-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 18px 16px;
+}
+
+.history-detail-card {
+  background: var(--mist-surface);
+  border: 1px solid var(--mist-border);
+  border-radius: 10px;
+  padding: 12px 16px;
+}
+
+.history-card-header {
+  display: flex;
+  align-items: center;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--mist-border-soft);
+}
+
+.history-card-title {
+  margin: 0;
+  color: var(--el-text-color-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
 }
 
 .history-detail-empty-shell {
@@ -3026,6 +2993,7 @@ async function copyOcrText() {
   flex: 1;
   min-height: 360px;
   padding: 28px 24px;
+  background: var(--mist-surface);
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -3074,28 +3042,13 @@ async function copyOcrText() {
   color: var(--el-color-white);
 }
 
-/* 中段通栏仪器抬头条：左侧上下主次排列避免折行，右侧居中对齐频率区。 */
-.history-telemetry-strip {
-  display: flex;
-  flex-direction: column;
-  padding: 10px 24px;
-  background: var(--mist-surface-subtle);
-  border-bottom: 1px solid var(--mist-border-soft);
-}
-
-.history-telemetry-row {
+/* 卡片 1：周期概况行（机台状态居左，起止时间居右）。 */
+.history-summary-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px 16px;
+  gap: 8px 16px;
   flex-wrap: wrap;
-}
-
-.history-telemetry-left {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
 }
 
 .history-telemetry-title {
@@ -3103,15 +3056,6 @@ async function copyOcrText() {
   align-items: center;
   gap: 8px;
   min-width: 0;
-}
-
-.history-telemetry-right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  margin-left: auto;
-  flex-wrap: wrap;
 }
 
 .history-telemetry-machine {
@@ -3125,13 +3069,6 @@ async function copyOcrText() {
   flex: none;
   border: 0;
   border-radius: 999px;
-}
-
-.history-strip-sep {
-  width: 1px;
-  height: 14px;
-  background: var(--mist-border);
-  flex: none;
 }
 
 .history-telemetry-times {
@@ -3150,22 +3087,25 @@ async function copyOcrText() {
   font-style: normal;
 }
 
-.history-copy-ocr-btn {
-  border: 0;
-  background: transparent;
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-  padding: 4px 8px;
-  border-radius: 6px;
-  cursor: pointer;
-  transition:
-    background-color var(--motion-state) ease,
-    color var(--motion-state) ease;
+/* 卡片 3：独立最终频率卡。 */
+.history-frequency-card {
+  padding: 11px 16px;
 }
 
-.history-copy-ocr-btn:hover:not(:disabled) {
-  background: var(--mist-surface-muted);
-  color: var(--el-color-primary);
+.history-detail-metric-freq {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+}
+
+.history-frequency-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
 }
 
 .history-detail-frequency {
@@ -3186,13 +3126,6 @@ async function copyOcrText() {
   font-size: 12.5px;
   font-weight: 500;
   letter-spacing: 0;
-}
-
-.history-detail-metric-freq {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
 }
 
 .history-frequency-inline {
@@ -3295,21 +3228,21 @@ async function copyOcrText() {
   background: var(--mist-darkroom-bg);
 }
 
-/* 醒目警告通栏：待复核时高辨识度呈现复核原因。 */
+/* 复核原因提示条：内嵌在周期概况卡底部，不再和其余区块叠条。 */
 .history-alert-strip {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 9px 24px;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 7px;
   background: var(--mist-amber-alert-bg);
-  border-bottom: 1px solid var(--mist-amber-alert-border);
-  box-shadow: inset 4px 0 0 var(--mist-amber-solid);
+  border: 1px solid var(--mist-amber-alert-border);
 }
 
 .history-alert-strip.is-readonly {
   background: var(--mist-amber-muted-bg);
-  border-bottom-color: var(--mist-border-soft);
-  box-shadow: inset 3px 0 0 var(--mist-amber-alert-border);
+  border-color: var(--mist-border-soft);
 }
 
 .history-alert-badge {
@@ -3337,7 +3270,7 @@ async function copyOcrText() {
   margin: 0;
   min-width: 0;
   color: var(--mist-amber-strong);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
   line-height: 1.45;
 }
@@ -3352,19 +3285,15 @@ async function copyOcrText() {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 12px 24px 0;
 }
 
-.history-copy-error {
-  margin: 0;
-  color: var(--el-color-danger);
-  font-size: 12px;
-}
-
-/* 下方对称「左三单值 · 右双列 8 位」字符矩阵。 */
+/* 卡片 2：对称「左三单值 · 右双列 8 位」文字结果 / 模型预审结果卡。 */
 .history-codes-section {
-  padding: 16px 24px 12px;
-  background: var(--mist-surface);
+  padding: 14px 16px;
+}
+
+.history-codes-section.is-model-suggested {
+  border-color: var(--el-color-primary-light-7);
 }
 
 .history-review-editor {
@@ -3380,7 +3309,7 @@ async function copyOcrText() {
 }
 
 .history-codes-left {
-  padding-right: 20px;
+  padding-right: 18px;
   border-right: 1px solid var(--mist-border-soft);
   display: flex;
   flex-direction: column;
@@ -3388,7 +3317,7 @@ async function copyOcrText() {
 }
 
 .history-codes-right {
-  padding-left: 20px;
+  padding-left: 18px;
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -3698,30 +3627,32 @@ async function copyOcrText() {
   flex-wrap: wrap;
 }
 
-/* 低存在感更多信息折叠区。 */
+/* 卡片 4：底部低存在感更多信息折叠卡。 */
 .history-detail-more-wrap {
-  padding: 0 24px 12px;
+  padding: 0 16px;
 }
 
 .history-detail-identifiers {
-  border-top: 1px solid var(--mist-border-soft);
+  border-top: 0;
   border-bottom: 0;
 }
 
 .history-detail-identifiers :deep(.el-collapse-item__header) {
-  height: 36px;
+  height: 38px;
   border-bottom: 0;
+  background: transparent;
   color: var(--el-text-color-secondary);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
 }
 
 .history-detail-identifiers :deep(.el-collapse-item__wrap) {
   border-bottom: 0;
+  background: transparent;
 }
 
 .history-detail-identifiers :deep(.el-collapse-item__content) {
-  padding-bottom: 8px;
+  padding-bottom: 10px;
 }
 
 .history-detail-identifiers :deep(.el-descriptions__body) {
@@ -3756,9 +3687,9 @@ async function copyOcrText() {
   justify-content: flex-start;
   gap: 10px;
   margin: 0;
-  padding: 10px 24px;
-  background: var(--mist-surface-subtle);
-  border-top: 1px solid var(--mist-border-soft);
+  padding: 10px 18px;
+  background: var(--mist-surface);
+  border-top: 1px solid var(--mist-border);
 }
 
 .history-detail-pager {
@@ -3963,16 +3894,6 @@ async function copyOcrText() {
   color: var(--el-text-color-regular);
   font-size: 12.5px;
   line-height: 1.6;
-}
-
-.batch-review-note {
-  margin: 10px 0 0;
-  padding: 8px 12px;
-  border-radius: 8px;
-  background: var(--el-color-primary-light-9);
-  color: var(--el-color-primary-dark-2);
-  font-size: 12px;
-  line-height: 1.5;
 }
 
 .batch-review-subnote,

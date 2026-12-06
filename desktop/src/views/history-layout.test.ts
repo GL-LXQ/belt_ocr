@@ -360,7 +360,7 @@ describe('历史页布局还原', () => {
     expect(wrapper.get('tbody .history-record-serial').text()).toBe('--')
   })
 
-  it('待复核详情采用顶部暗房、通栏抬头、醒目警告条与左三右二复核矩阵', async () => {
+  it('待复核详情采用顶部暗房与下方卡片分区（概况、复核文字、最终频率、更多信息）', async () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
@@ -377,11 +377,21 @@ describe('历史页布局还原', () => {
               (name) => !name.startsWith('el-') && !name.startsWith('is-'),
             ) || element.className,
         ),
+    ).toEqual(['evidence-preview', 'history-detail-body'])
+    expect(
+      Array.from(body.get('.history-detail-body').element.children).map(
+        (element) =>
+          Array.from(element.classList).find(
+            (name) =>
+              name !== 'history-detail-card' &&
+              !name.startsWith('el-') &&
+              !name.startsWith('is-'),
+          ) || element.className,
+      ),
     ).toEqual([
-      'evidence-preview',
       'history-detail-summary',
-      'history-alert-strip',
       'history-review-card',
+      'history-frequency-card',
       'history-detail-more-wrap',
     ])
     expect(body.findAll('.history-detail-metric')).toHaveLength(4)
@@ -445,7 +455,7 @@ describe('历史页布局还原', () => {
     await flushPromises()
     await openRecord(wrapper)
     const body = new DOMWrapper(document.body)
-    const thumbnail = body.get('.history-telemetry-right .history-frequency-thumbnail')
+    const thumbnail = body.get('.history-frequency-card .history-frequency-thumbnail')
 
     // 缩略图紧贴原位频率输入框，请求复用鉴权，皮带数量和选择独立。
     expect(thumbnail.get('img').attributes('alt')).toBe('频率截图缩略图')
@@ -2102,13 +2112,17 @@ describe('历史页模型预审', () => {
     await flushPromises()
     expect(wrapper.get('tbody .history-record-model').text()).toBe('MOCK00001')
     expect(wrapper.get('tbody .history-record-serial').text()).toBe('--')
-    expect(wrapper.get('tbody .history-model-cell').attributes('title')).toContain('模拟预审')
+    expect(wrapper.get('tbody .history-model-cell').attributes('title')).toContain('模型预审')
+    expect(wrapper.get('tbody .history-model-cell').attributes('title')).not.toContain('模拟预审')
     expect(wrapper.get('tbody .history-model-cell').attributes('title')).toContain('BATCH20261016G')
     expect(wrapper.get('tbody .history-status').text()).toBe('模型已预审')
     await wrapper.get(`[aria-label="查看周期 ${record.cycle_id}"]`).trigger('click')
     await flushPromises()
+    const reviewCard = wrapper.get('.history-review-card.is-model-suggested')
+    expect(reviewCard.get('.history-card-title').text()).toBe('模型预审结果')
+    expect(reviewCard.text()).not.toContain('模拟预审')
     expect(getReviewField(wrapper, '>8位文字')).toBe('MOCK00001')
-    expect(wrapper.get('[aria-label="原 OCR 对照"]').text()).toContain('BATCH20261016G')
+    expect(reviewCard.get('[aria-label="原 OCR 对照"]').text()).toContain('BATCH20261016G')
     expect(
       wrapper.findAll('.evidence-select-checkbox input').map(({ element }) =>
         (element as HTMLInputElement).checked,
@@ -2125,7 +2139,7 @@ describe('历史页模型预审', () => {
     await flushPromises()
     const confirmation = wrapper.get('[aria-label="确认完成复核？"]')
     expect(confirmation.text()).toContain('删除图片7张')
-    expect(confirmation.text()).toContain('模拟预审文字')
+    expect(confirmation.text()).not.toContain('模拟预审')
     expect(
       requests.some(
         ({ url }) => url.pathname.endsWith('/images/image-7') && url.search === '?thumbnail=true',
@@ -2236,8 +2250,7 @@ describe('历史页模型预审', () => {
     const wrapper = mountPage()
     await flushPromises()
     const failedTag = wrapper.findAll('tbody .history-status .el-tag').at(-1)!
-    expect(failedTag.text()).toBe('预审失败')
-    expect(failedTag.attributes('title')).toBe('预审失败：无可用皮带图')
+    expect(failedTag.text()).toBe('待复核')
     await wrapper.get('[aria-label="全选当前页待复核记录"] input').setValue(true)
     await getButton(wrapper, '转为已复核').trigger('click')
     await flushPromises()
