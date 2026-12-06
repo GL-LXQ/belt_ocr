@@ -68,7 +68,7 @@ class OCRResult:
     recognized_lines: tuple[str, ...]  # 按终选顺序排列的规范化正式识别文字
     selected_frames: tuple[CycleFrame, ...]  # 最终选中的内存图片
     line_frame_ids: tuple[tuple[str, ...], ...]  # 每条文字对应的证据图片编号
-    review_frames: tuple[CycleFrame, ...] = ()  # 待复核时保留的全部原始帧
+    review_frames: tuple[CycleFrame, ...] = ()  # 按 OCR 复核原因选出的原始证据帧
     review_reason: str | None = None  # 待复核原因
     recognized_confidences: tuple[float, ...] = ()  # 与最终文字按索引对应的原始识别置信度
     backup_lines: tuple[str, ...] = ()  # 按票序保留的长文本和 8 位备用编号

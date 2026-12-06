@@ -87,17 +87,17 @@ def review_runtime(tmp_path, recognizer):
     database.close()
 
 
-def create_cycle_frames(machine_id, cycle_id, pixel_offset=0):
+def create_cycle_frames(machine_id, cycle_id, pixel_offset=0, *, captured_times=(1.0,) * 5):
     """创建五张带独立原始像素和周期身份的相机帧。"""
     frames = []
-    for frame_number in range(1, 6):
+    for frame_number, captured_monotonic in enumerate(captured_times, start=1):
         # 为每张原始图片分配可区分的像素和相机编号。
         camera_frame = CameraFrame(
             camera_serial=f"CAMERA{machine_id}",
             frame_number=frame_number,
             device_timestamp=0,
             host_timestamp=0,
-            received_monotonic=1.0,
+            received_monotonic=captured_monotonic,
             width=2,
             height=2,
             pixel_type=PIXEL_TYPE_MONO8,
@@ -113,7 +113,7 @@ def create_cycle_frames(machine_id, cycle_id, pixel_offset=0):
                 camera_serial=camera_frame.camera_serial,
                 frame_id=f"frame-{frame_number}",
                 captured_at="2026-10-20T03:00:00+00:00",
-                captured_monotonic=1.0,
+                captured_monotonic=captured_monotonic,
                 camera_frame=camera_frame,
             )
         )
@@ -121,7 +121,7 @@ def create_cycle_frames(machine_id, cycle_id, pixel_offset=0):
 
 
 def prepare_selection(frames):
-    """只将两张抽选帧作为 OCR 输入，保留全部原始帧供复核。"""
+    """只将第二、三张抽选帧作为 OCR 输入。"""
     selected_frames = frames[1:3]
     prepared_frames = tuple(
         PreparedOCRFrame(
@@ -194,24 +194,26 @@ def recognize_unknown_orientation(recognizer, frames, synchronize=None):
     )
 
 
-def test_unknown_orientation_skips_text_selection_and_keeps_all_frames(
+def test_unknown_orientation_skips_text_selection_and_keeps_review_union(
     recognizer, monkeypatch
 ):
     # 禁止方向未知时调用文字终选。
     select_text = Mock(side_effect=AssertionError("方向未知时不应执行文字终选"))
     monkeypatch.setattr(recognizer, "generate_final_text_and_images", select_text)
-    frames = create_cycle_frames("1", "cycle-1")
+    frames = create_cycle_frames("1", "cycle-1", captured_times=(10.0, 13.0, 13.5, 13.9, 14.1))
+    # 窗外另一张同号原图未送检，不应因帧号相同而补入。
+    frames = (*frames[:-1], replace(frames[-1], frame_id=frames[2].frame_id))
 
     # 通过真实识别入口处理只包含两张抽选图的模型结果。
     result = recognize_unknown_orientation(recognizer, frames)
 
-    # 正式文字为空，复核原因准确，五张原始帧全部保留。
+    # 保留窗内第一、二张和跨窗送检的第三张，第二张只出现一次。
     assert result.recognized_lines == ()
     assert result.recognized_confidences == ()
     assert result.selected_frames == ()
     assert result.line_frame_ids == ()
     assert result.review_reason == "无法确定文字方向"
-    assert result.review_frames is frames
+    assert result.review_frames == frames[:3]
     select_text.assert_not_called()
 
 
@@ -508,7 +510,7 @@ async def test_parallel_machine_cycles_keep_review_results_and_evidence_isolated
     )
     storage_tasks = []
     for (machine, cycle_id, frames), result in zip(contexts, results):
-        assert result.review_frames is frames
+        assert result.review_frames == frames
         context = create_closed_cycle(machine, cycle_id, result)
         await machine.try_finalize_cycle_result(context.cycle)
         storage_tasks.append(context.result_storage_task)
@@ -582,7 +584,7 @@ async def test_model_failure_and_no_qualified_images_keep_existing_behavior(
     else:
         assert event.event_type == EventType.OCR_COMPLETED
         assert event.payload.review_reason == "初筛无合格图片"
-        assert event.payload.review_frames is frames
+        assert event.payload.review_frames == frames
         worker.recognize_prepared_images.assert_not_called()
     assert review_runtime.failures == []
 
@@ -625,15 +627,15 @@ def test_final_review_without_serial_preserves_available_text(
         prepare_selection(frames),
     )
 
-    # 两种复核结果均保留全部原始帧。
+    # 两种文字终选复核都只保留进入 DET 的原图。
     assert result.recognized_lines == expected_lines
-    assert result.review_frames is frames
+    assert result.review_frames == frames[1:3]
     assert result.review_reason == expected_reason
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "image_results, expected_reason",
+    "image_results, expected_reason, expected_frame_indices",
     [
         (
             [
@@ -641,6 +643,15 @@ def test_final_review_without_serial_preserves_available_text(
                 {"blocks": []},
             ],
             "未识别出有效文字；缺少频率",
+            (1, 2),
+        ),
+        (
+            [
+                {"blocks": [{"lines": [create_ocr_line("ABCDEFGHI", 0.95, 0)]}]},
+                {"blocks": [{"lines": [create_ocr_line("BCDEFGHIJ", 0.95, 0)]}]},
+            ],
+            "缺少 8位；缺少频率",
+            (1, 2),
         ),
         (
             [
@@ -656,15 +667,17 @@ def test_final_review_without_serial_preserves_available_text(
                 },
             ],
             "缺少频率",
+            (1,),
         ),
     ],
-    ids=["all_missing_and_no_freq", "serial_present_and_no_freq"],
+    ids=["all_missing_and_no_freq", "serial_missing_and_no_freq", "serial_present_and_no_freq"],
 )
 async def test_runtime_combines_ocr_and_missing_frequency_review_reasons(
     recognizer,
     review_runtime,
     image_results,
     expected_reason,
+    expected_frame_indices,
 ):
     # 构造带真实 OCR 复核结果且缺少最终频率的已关闭周期。
     machine = review_runtime.create_machine("1")
@@ -680,6 +693,7 @@ async def test_runtime_combines_ocr_and_missing_frequency_review_reasons(
     context.cycle.final_frequency = None
     context.cycle.measurement_frequencies.clear()
     context.cycle.frequency_state = FrequencyState.FAILED
+    context.frequency_image = np.zeros((2, 2), dtype=np.uint8)
 
     # 保存周期记录并核对合并后的复核原因顺序与格式。
     await machine.try_finalize_cycle_result(context.cycle)
@@ -688,6 +702,11 @@ async def test_runtime_combines_ocr_and_missing_frequency_review_reasons(
     record = CycleRecordRepo(review_runtime.configuration.database_path).get_record("cycle-combined")
     assert record["needs_review"] == 1
     assert record["review_reason"] == expected_reason
+    directory = Path(record["evidence_directory"])
+    assert {path.stem for path in directory.glob("*.jpg")} == {
+        frames[index].frame_id for index in expected_frame_indices
+    }
+    assert (directory / "frequency" / "frequency.jpg").is_file()
     assert review_runtime.failures == []
 
 
@@ -716,6 +735,6 @@ async def test_backup_only_frame_follows_existing_evidence_policy(recognizer, re
     record = CycleRecordRepo(review_runtime.configuration.database_path).get_record("backup-evidence")
     assert json.loads(record["backup_lines"]) == ["BELT0000B"]
     assert bool(record["needs_review"]) == (not with_serial)
-    expected_frames = (frames[1],) if with_serial else frames
+    expected_frames = (frames[1],) if with_serial else frames[1:3]
     directory = Path(record["evidence_directory"])
     assert {path.stem for path in directory.glob("*.jpg")} == {frame.frame_id for frame in expected_frames}

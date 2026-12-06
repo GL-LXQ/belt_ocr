@@ -24,7 +24,16 @@ from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
 from src.config_util import AppConfig
 from src.database import initialize_database_schema
 from src.exceptions import CameraParameterError
-from src.enums import CycleState, EventType, FrequencyMode, FrequencyState, OCRState, ProgressStage, ProgressStatus
+from src.enums import (
+    CycleState,
+    EventType,
+    FrequencyMode,
+    FrequencyState,
+    MachineOverallStatus,
+    OCRState,
+    ProgressStage,
+    ProgressStatus,
+)
 from src.evidence_storage import FREQUENCY_IMAGE_PATH
 from src.logging_config import RuntimeLogFormatter
 from tests.machine_fps_helpers import save_machine_fps
@@ -140,6 +149,7 @@ async def create_runtime(
     machine_frame_rates=None,
     frequency_mode=FrequencyMode.ENABLED,
     start_ignore_ms=0,
+    diagnostics_enabled=False,
 ):
     """建立真实系统、机器事件处理和图片初筛，替换实际 OCR。"""
     # 保留真实图片转换、ROI、筛选和前 24 张合格帧增强逻辑。
@@ -151,10 +161,10 @@ async def create_runtime(
     original_filter = recognizer._filter_frame_for_ocr
     recognized_inputs = {}
 
-    def filter_frame(frame, frame_index, stats):
+    def filter_frame(frame, frame_index, stats, **options):
         if filter_operation is not None:
             filter_operation(frame, frame_index)
-        return original_filter(frame, frame_index, stats)
+        return original_filter(frame, frame_index, stats, **options)
 
     @asynccontextmanager
     async def acquire_ocr_access():
@@ -180,6 +190,9 @@ async def create_runtime(
     recognizer.has_pending_operation = Mock(return_value=False)
     recognizer.request_abort = Mock()
     recognizer.close_async = AsyncMock()
+    recognizer.cycle_debug_enabled = diagnostics_enabled
+    recognizer.cycle_debug_output_dir = temporary_directory / "debug_cycles"
+    recognizer.cycle_debug_max_cycles = 20
 
     # 模拟横移达标，让通过前置初筛的图片计入停拍名额。
     monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((110.0, 0.0), 0.95))
@@ -1430,18 +1443,21 @@ async def test_targeted_close_only_stops_its_active_cycle(tmp_path, monkeypatch)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("fps", "valid_ticks", "expected_gap_ms", "needs_review"),
+    ("fps", "valid_ticks", "expected_gap_ms", "expected_threshold_ms", "has_gap"),
     [
-        (80, (1, 2), 1750, True),
-        (80, (1, 2, *range(10, 17)), 1000, True),
-        (8, tuple(range(1, 17)), 125, False),
-        (1, (8, 16), 1000, False),
-        (None, (1, 2, *range(10, 17)), 1000, True),
+        (80, (1, 2), 1750, 1000, True),
+        (80, (1, 2, *range(10, 17)), 1000, 1000, True),
+        (8, tuple(range(1, 17)), 125, 1000, False),
+        (1, (8, 16), 1000, 3000, False),
+        (2, (4, 16), 1500, 1500, True),
+        (None, (1, 2, *range(10, 17)), 1000, 1000, True),
     ],
-    ids=["stalled", "resumed", "under-target", "low-fps", "missing-fps"],
+    ids=["stalled", "resumed", "under-target", "low-fps-below-threshold", "low-fps-at-threshold", "missing-fps"],
 )
-async def test_capture_gap_review_and_evidence(tmp_path, monkeypatch, fps, valid_ticks, expected_gap_ms, needs_review):
-    """按取帧时钟模拟断帧、恢复及低帧率，核对真实月库复核结果和选中证据。"""
+async def test_capture_gap_audit_and_evidence(
+    tmp_path, monkeypatch, fps, valid_ticks, expected_gap_ms, expected_threshold_ms, has_gap,
+):
+    """按真实取帧流程验证断帧阈值、独立后台审计与正常周期证据。"""
     async with create_runtime(
         tmp_path, monkeypatch, frame_count=None, frame_interval_seconds=0,
         machine_frame_rates={1: fps if fps is not None else 80}, capture_timeout_ms=2000,
@@ -1460,37 +1476,131 @@ async def test_capture_gap_review_and_evidence(tmp_path, monkeypatch, fps, valid
         def read_frame(stop_requested, timeout_ms):
             nonlocal tick
             tick += 1
-            return original_read(stop_requested, timeout_ms) if tick in valid_ticks else None
+            if tick in valid_ticks:
+                return original_read(stop_requested, timeout_ms)
+            if tick == 3:
+                camera.received_frame_count += 1
+                camera.abnormal_image_count += 1
+                camera.packet_loss_frame_count += 1
+                camera.lost_packet_count += 4
+            return None
 
         async def recognize_one(process, cycle_id, frames, qualified):
             return OCRResult(("1234567A",), (frames[0],), ((frames[0].frame_id,),))
 
+        # 受控延迟主库写入，验证 OCR、月库保存与停机排空的边界。
+        audit_started = threading.Event()
+        allow_audit = threading.Event()
+        save_abnormal_event = runtime.database.save_abnormal_event
+
+        def save_event(reason, **fields):
+            if reason == "相机采集中途断帧":
+                audit_started.set()
+                assert allow_audit.wait(timeout=5)
+            return save_abnormal_event(reason, **fields)
+
         monkeypatch.setattr(camera, "read_frame", read_frame)
         monkeypatch.setattr(runtime.text_recognizer, "recognize_qualified_frames_async", recognize_one)
-        context = await start_cycle(runtime)
-        cycle = context.cycle
-        await wait_until(lambda: cycle.ocr_state == OCRState.COMPLETED)
-        evidence = cycle.ocr_result.selected_frames[0]
-        assert runtime.frame_screening_memory_budget.used_bytes == len(evidence.camera_frame.image_bytes)
+        monkeypatch.setattr(runtime.database, "save_abnormal_event", save_event)
+        try:
+            context = await start_cycle(runtime)
+            cycle = context.cycle
+            await wait_until(lambda: cycle.ocr_state == OCRState.COMPLETED)
+            evidence = cycle.ocr_result.selected_frames[0]
+            assert runtime.frame_screening_memory_budget.used_bytes == len(evidence.camera_frame.image_bytes)
 
-        # 提供有效频率，使断帧成为唯一可能的复核原因。
-        measurement = FrequencyMeasurement(cycle.cycle_id, cycle.frequency_meter_serial, 47.25)
-        await runtime.publish_event(
-            RuntimeEvent(EventType.FREQUENCY_MEASURED, "1", cycle.cycle_id, FrequencyReading(measurement))
-        )
-        await machine.queue.join()
-        await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
-        await wait_until(lambda: cycle.state == CycleState.COMMITTED)
+            # 提供有效频率并正常关闭现场周期。
+            measurement = FrequencyMeasurement(cycle.cycle_id, cycle.frequency_meter_serial, 47.25)
+            await runtime.publish_event(
+                RuntimeEvent(EventType.FREQUENCY_MEASURED, "1", cycle.cycle_id, FrequencyReading(measurement))
+            )
+            await machine.queue.join()
+            await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+            await wait_until(lambda: cycle.state == CycleState.COMMITTED)
+            await wait_until(lambda: cycle.cycle_id not in machine.cycle_contexts)
+
+            if has_gap:
+                await wait_until(audit_started.is_set)
+                with pytest.raises(asyncio.TimeoutError):
+                    await runtime.wait_until_idle(0.01)
+        finally:
+            allow_audit.set()
+        await runtime.wait_until_idle(1)
 
         record = CycleRecordRepo(runtime.config.database_path).get_record(cycle.cycle_id)
         assert cycle.capture_summary["max_capture_gap_ms"] == pytest.approx(expected_gap_ms)
-        assert bool(record["needs_review"]) == needs_review
-        assert record["review_reason"] == ("相机采集中途断帧" if needs_review else None)
+        assert not record["needs_review"]
+        assert record["review_reason"] is None
         assert json.loads(record["recognized_lines"]) == ["1234567A"]
         assert record["final_frequency_hz"] == 47.25
         assert [path.stem for path in Path(record["evidence_directory"]).glob("*.jpg")] == [evidence.frame_id]
-        await wait_until(lambda: cycle.cycle_id not in machine.cycle_contexts)
         assert runtime.frame_screening_memory_budget.used_bytes == 0
+        assert machine.overall_status == MachineOverallStatus.ONLINE
+        assert runtime.failure is None
+
+        events = runtime.database.abnormal_event_repo.get_event_page(machine_id="1", cycle_id=cycle.cycle_id)["events"]
+        if has_gap:
+            audit, = events
+            assert audit["reason"] == "相机采集中途断帧"
+            assert audit["event_type"] == EventType.CAPTURE_COMPLETED.value
+            assert audit["event_id"]
+            target_fps = "未配置" if fps is None else f"{fps} FPS"
+            assert f"最长缺帧间隔：{expected_gap_ms} ms" in audit["detail"]
+            assert f"判定阈值：{expected_threshold_ms} ms" in audit["detail"]
+            assert f"目标帧率：{target_fps}" in audit["detail"]
+            assert f"接收帧数：{len(valid_ticks) + 1}" in audit["detail"]
+            assert "异常帧数：1；丢包帧：1 张；丢包：4 个" in audit["detail"]
+        else:
+            assert events == []
+
+        # 已登记断帧的机台仍可受理下一轮 START。
+        if has_gap:
+            monkeypatch.setattr(camera_module, "time", time)
+            monkeypatch.setattr(camera, "read_frame", original_read)
+            camera.stop_after_frames = 1
+            next_context = await start_cycle(runtime)
+            assert next_context.cycle.cycle_id != cycle.cycle_id
+            await wait_until(lambda: next_context.cycle.ocr_state == OCRState.COMPLETED)
+            await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+            await wait_until(lambda: next_context.cycle.state == CycleState.COMMITTED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True], ids=["no-frames", "interrupted"])
+async def test_capture_gap_audit_ignores_unsuccessful_capture(tmp_path, monkeypatch, interrupted):
+    """零帧结果或已中断周期的迟到采图结果均不登记断帧。"""
+    async with create_runtime(tmp_path, monkeypatch, frame_count=1) as runtime:
+        machine = runtime.machines["1"]
+        capture_events = []
+
+        async def hold_capture_result(event):
+            capture_events.append(event)
+
+        monkeypatch.setattr(machine.camera, "publish_event", hold_capture_result)
+        context = await start_cycle(runtime)
+        cycle = context.cycle
+        await wait_until(lambda: bool(capture_events))
+
+        # 延迟采图结果，模拟它在中断后才到达机器队列。
+        if interrupted:
+            await runtime.publish_event(RuntimeEvent(EventType.IO_INTERRUPTED, "1", cycle.cycle_id))
+            await machine.queue.join()
+            assert cycle.state == CycleState.FAILED
+
+        event, = capture_events
+        assert event.event_type == EventType.CAPTURE_COMPLETED
+        capture_result = replace(
+            event.payload,
+            frames=event.payload.frames if interrupted else (),
+            statistics={**event.payload.statistics, "max_capture_gap_ms": 1500},
+        )
+        await runtime.publish_event(replace(event, payload=capture_result))
+        await machine.queue.join()
+        assert cycle.state == CycleState.FAILED
+        assert not machine.background_audit_tasks
+        await wait_until(lambda: context.failure_audit_task is None)
+        events = runtime.database.abnormal_event_repo.get_event_page(cycle_id=cycle.cycle_id)["events"]
+        assert [event["reason"] for event in events] == ([] if interrupted else ["本轮未采集到图像"])
 
 
 @pytest.mark.asyncio
@@ -1785,42 +1895,87 @@ async def test_monitor_stop_during_first_read_discards_cancelled_tail_safely(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("review_reason", ["初筛无合格图片", "无法确定文字方向", "缺少 8位"])
-async def test_text_review_keeps_budget_until_full_evidence_saved(tmp_path, monkeypatch, review_reason):
-    """文字复核的全部采集原图在落盘期间仍占预算，周期回收后归零。"""
-    async with create_runtime(tmp_path, monkeypatch, frequency_mode=FrequencyMode.DISABLED) as runtime:
+@pytest.mark.parametrize(
+    ("review_reason", "expected_indices", "diagnostics_enabled"),
+    [
+        ("初筛无合格图片", (1, 2, 3, 4, 5, 6), False),
+        ("无法确定文字方向", (1, 2, 3, 4, 5, 6, 8), False),
+        ("未识别出有效文字", (2, 5, 8), False),
+        ("缺少 8位", (2, 5, 8), False),
+        ("缺少 8位", (2, 5, 8), True),
+    ],
+    ids=["screening", "orientation", "no-text", "missing-eight", "diagnostics"],
+)
+async def test_text_review_saves_subset_and_releases_unused_budget(
+    tmp_path, monkeypatch, review_reason, expected_indices, diagnostics_enabled,
+):
+    """文字复核落盘用精简证据，调试报告开启时仍保留完整原图与初筛明细。"""
+    async with create_runtime(
+        tmp_path, monkeypatch, frequency_mode=FrequencyMode.DISABLED, diagnostics_enabled=diagnostics_enabled,
+    ) as runtime:
         machine = runtime.machines["1"]
+        camera = machine.camera.sdk_camera
         recognizer = runtime.text_recognizer
         budget = runtime.frame_screening_memory_budget
-        if review_reason == "初筛无合格图片":
-            monkeypatch.setattr(
-                text_recognizer_module, "analyze_no_text_frame", lambda *args, **kwargs: SimpleNamespace(excluded=True)
-            )
+        detected_indices = () if review_reason == "初筛无合格图片" else (2, 5, 8)
+        read_frame = camera.read_frame
+        frame_offsets = (0, 0.05, 0.2, 1.0, 2.5, 3.0, 3.1, 3.2)
 
-        # 模拟模型输出，沿用正式识别器的判向复核、文字终选和全套原图交接。
-        def infer(process, prepared_frames):
+        # 固定原图时间戳，使第六帧恰在截断点，第八帧在窗外进入 DET。
+        def read_timed_frame(stop_requested, timeout_ms):
+            frame = read_frame(stop_requested, timeout_ms)
+            first_frame_at = camera.captured_frames[1][0].received_monotonic
+            return replace(frame, received_monotonic=first_frame_at + frame_offsets[frame.host_timestamp - 1])
+
+        def analyze_no_text(image, **options):
+            excluded = int(image[0, 0]) - 40 not in detected_indices
+            return SimpleNamespace(excluded=excluded, to_dict=lambda: {"excluded": excluded})
+
+        monkeypatch.setattr(camera, "read_frame", read_timed_frame)
+        monkeypatch.setattr(text_recognizer_module, "analyze_no_text_frame", analyze_no_text)
+        monkeypatch.setattr(
+            text_recognizer_module, "analyze_edge_text",
+            lambda *args, **kwargs: SimpleNamespace(excluded=False, to_dict=dict),
+        )
+
+        # 模拟模型输出，沿用正式识别器的判向、文字终选和留图规则。
+        def infer(process, prepared_frames, *, diagnostics_sink=None):
+            actual_indices = tuple(frame.original_frame.camera_frame.host_timestamp for frame in prepared_frames)
+            assert actual_indices == detected_indices
+            if diagnostics_sink is not None:
+                diagnostics_sink["sent_frame_ids"] = [frame.frame_id for frame in prepared_frames]
             if review_reason == "无法确定文字方向":
                 return [{"blocks": [], "review_reason": review_reason} for _ in prepared_frames]
+            if review_reason == "未识别出有效文字":
+                return [{"blocks": []} for _ in prepared_frames]
             line = {"text": "BELT20260414A", "bbox": [10, 10, 80, 40], "confidence": 0.99}
             return [{"blocks": [{"lines": [line]}]} for _ in prepared_frames]
 
-        async def recognize(process, cycle_id, frames, qualified):
-            return recognizer.recognize_qualified_frames(process, cycle_id, frames, qualified)
+        async def recognize(process, cycle_id, frames, qualified, *, ocr_debug=None):
+            return recognizer.recognize_qualified_frames(process, cycle_id, frames, qualified, ocr_debug=ocr_debug)
 
         recognizer.final_text_min_confidence = 0.9
         monkeypatch.setattr(recognizer, "recognize_prepared_images", infer)
         monkeypatch.setattr(recognizer, "recognize_qualified_frames_async", recognize)
-        cycle = (await start_cycle(runtime)).cycle
+        context = await start_cycle(runtime)
+        cycle = context.cycle
         await wait_until(lambda: cycle.ocr_state == OCRState.COMPLETED)
         result = cycle.ocr_result
         assert result.review_reason == review_reason
-        expected_bytes = sum(len(frame.image_bytes) for frame in machine.camera.sdk_camera.captured_frames[1])
+        assert tuple(frame.camera_frame.host_timestamp for frame in result.review_frames) == expected_indices
+        raw_frames = camera.captured_frames[1]
+        assert len(raw_frames) == len(frame_offsets)
+        expected_bytes = sum(
+            len(frame.image_bytes) for frame in raw_frames
+            if diagnostics_enabled or frame.host_timestamp in expected_indices
+        )
+        assert context.result_storage_task is None
         assert budget.used_bytes == expected_bytes
-        evidence_ids = {frame.frame_id for frame in result.review_frames}
-        assert len(evidence_ids) == 8
+        encoded_indices = []
 
         def encode_image(frame, image_format):
             assert budget.used_bytes == expected_bytes
+            encoded_indices.append(frame.host_timestamp)
             return frame.image_bytes
 
         monkeypatch.setattr(machine.camera, "encode_image", encode_image)
@@ -1828,15 +1983,30 @@ async def test_text_review_keeps_budget_until_full_evidence_saved(tmp_path, monk
         await wait_until(lambda: cycle.cycle_id not in machine.cycle_contexts)
         record = CycleRecordRepo(runtime.config.database_path).get_record(cycle.cycle_id)
         assert record["needs_review"]
-        assert {path.stem for path in Path(record["evidence_directory"]).glob("*.jpg")} == evidence_ids
+        assert record["review_reason"] == f"{review_reason}；缺少频率"
+        assert tuple(encoded_indices) == expected_indices
+        assert {path.stem for path in Path(record["evidence_directory"]).glob("*.jpg")} == {
+            frame.frame_id for frame in result.review_frames
+        }
         assert budget.used_bytes == 0
+
+        if diagnostics_enabled:
+            report_directory = recognizer.cycle_debug_output_dir
+            await wait_until(lambda: (report_directory / "manifest.js").is_file())
+            report_path, = report_directory.glob("*/report.json")
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            assert [frame["frame_number"] for frame in report["frames"]] == [frame.frame_number for frame in raw_frames]
+            for frame, original in zip(report["frames"], raw_frames, strict=True):
+                assert frame["no_text"]["excluded"] == (original.host_timestamp not in detected_indices)
+                image = cv2.imread(str(report_path.parent / frame["image_path"]), cv2.IMREAD_GRAYSCALE)
+                assert image.tobytes() == original.image_bytes
 
 
 @pytest.mark.asyncio
 async def test_all_frames_filtered_keeps_original_review_order_without_ocr(
     tmp_path, monkeypatch
 ):
-    """并行初筛全部淘汰时保留所有原图复核，跳过后续增强和 OCR。"""
+    """并行初筛全部淘汰时按采集顺序留图复核，跳过后续增强和 OCR。"""
     async with create_runtime(tmp_path, monkeypatch) as runtime:
         # 无字帧全部淘汰后，不再执行边缘筛选和图像增强。
         monkeypatch.setattr(
@@ -1861,7 +2031,7 @@ async def test_all_frames_filtered_keeps_original_review_order_without_ocr(
         result = context.cycle.ocr_result
         original_frames = runtime.machines["1"].camera.sdk_camera.captured_frames[1]
 
-        # 人工复核保留全部原始图片、原始顺序和对应周期。
+        # 本轮所有原图均在三秒窗内，保留原始顺序和对应周期。
         assert runtime.recognized_inputs == {}
         assert result.recognized_lines == ()
         assert result.selected_frames == ()

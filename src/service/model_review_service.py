@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 MODEL_REVIEW_REASONS = frozenset({
     "初筛无合格图片", "无法确定文字方向", "未识别出有效文字",
-    "缺少 8位", "相机采集中途断帧",
+    "缺少 8位",
 })
 
 ReviewOutcome = Literal["succeeded", "failed", "skipped", "cancelled"]
@@ -34,7 +34,7 @@ class ModelReviewService:
         self.repository = cycle_record_service.cycle_record_repo
 
     def list_candidates(self, cancel_event: Event | None = None) -> list[str]:
-        """读取过去 30 天内未尝试、含文字或采集原因的周期编号。"""
+        """读取过去 30 天内未尝试模型预审、含 OCR 复核原因的周期编号。"""
         end_time = datetime.now(timezone.utc)
         start_time = end_time - timedelta(days=30)
         return [

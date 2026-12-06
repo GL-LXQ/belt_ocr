@@ -340,13 +340,13 @@ async def test_image_format_keeps_original_evidence_selection(
         replace(frame, frame_id=f"frame-{frame_number}", camera_frame=object())
         for frame, frame_number in zip(selected_frames, (3, 4))
     )
-    captured_frames = selected_frames + additional_frames
+    review_frames = (selected_frames[0], *additional_frames)
 
-    # 只在 OCR 待复核时选择全部采集帧。
+    # OCR 待复核时使用识别器给出的复核证据。
     review_reason = "无法确定文字方向" if business_case == "ocr_review" else None
     context.cycle.ocr_result = replace(
         context.cycle.ocr_result,
-        review_frames=captured_frames,
+        review_frames=review_frames,
         review_reason=review_reason,
     )
     if business_case == "frequency_missing":
@@ -363,7 +363,7 @@ async def test_image_format_keeps_original_evidence_selection(
     # 图片数量、帧编号和编码输入始终遵循原有业务选择。
     repository = CycleRecordRepo(evidence_runtime.configuration.database_path)
     record = repository.get_record("cycle-1")
-    saved_frames = captured_frames if review_reason else selected_frames
+    saved_frames = review_frames if review_reason else selected_frames
     image_format = machine.config.evidence_image_format
     image_directory = evidence_runtime.configuration.evidence_directory.joinpath(
         "2026", "10", "19", "1", "cycle-1"

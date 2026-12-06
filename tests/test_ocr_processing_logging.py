@@ -40,13 +40,13 @@ def _create_recognizer(monkeypatch, no_text_result, edge_result):
     return recognizer
 
 
-def _create_frame(frame_number):
+def _create_frame(frame_number, captured_monotonic=0.0):
     camera_frame = CameraFrame(
         camera_serial="CAM01",
         frame_number=frame_number,
         device_timestamp=0,
         host_timestamp=0,
-        received_monotonic=0.0,
+        received_monotonic=captured_monotonic,
         width=2,
         height=2,
         pixel_type=PIXEL_TYPE_MONO8,
@@ -59,7 +59,7 @@ def _create_frame(frame_number):
         camera_serial="CAM01",
         frame_id=f"capture-1-{frame_number}",
         captured_at="2026-01-01T00:00:00+00:00",
-        captured_monotonic=0.0,
+        captured_monotonic=captured_monotonic,
         camera_frame=camera_frame,
     )
 
@@ -164,15 +164,15 @@ def test_selected_camera_roi_keeps_evidence_pixels_and_zero_origin(monkeypatch):
     assert prepared_frame.enhanced_image.tobytes() == camera_frame.image_bytes
 
 
-def test_no_qualified_frames_keep_all_original_frames_for_review(monkeypatch):
+def test_no_qualified_frames_keep_every_original_within_three_seconds_of_first_frame(monkeypatch):
     no_text_result = NoTextFilterResult(True, 1, 1, [], None)
     edge_result = EdgeFilterResult(False, (0, 2), 2, 2, 0.03, 4, 2.0, 10, 20, 10, 40, 0, 0, [])
     recognizer = _create_recognizer(monkeypatch, no_text_result, edge_result)
-    frames = tuple(_create_frame(index) for index in range(1, 4))
+    frames = tuple(_create_frame(index, 10.0 + index / 160) for index in range(482))
 
     result = recognizer.create_no_qualified_frames_result(frames)
 
-    assert result.review_frames == frames
+    assert result.review_frames == frames[:481]
     assert result.review_reason == "初筛无合格图片"
 
 
@@ -180,9 +180,8 @@ def test_ocr_submission_keeps_selected_frame_order_and_identity(monkeypatch):
     no_text_result = NoTextFilterResult(False, 8, 8, [], (0, 0, 2, 2))
     edge_result = EdgeFilterResult(False, (0, 2), 2, 2, 0.03, 4, 2.0, 10, 20, 10, 40, 0, 0, [])
     recognizer = _create_recognizer(monkeypatch, no_text_result, edge_result)
-    selection = recognizer.select_qualified_frames(
-        tuple(_create_frame(index) for index in range(1, 31))
-    )
+    frames = tuple(_create_frame(index) for index in range(1, 31))
+    selection = recognizer.select_qualified_frames(frames)
     submitted_images = []
 
     class OcrProcess:
@@ -199,12 +198,12 @@ def test_ocr_submission_keeps_selected_frame_order_and_identity(monkeypatch):
     result = recognizer.recognize_qualified_frames(
         OcrProcess(),
         "cycle-1",
-        tuple(_create_frame(index) for index in range(1, 31)),
+        frames,
         selection,
     )
 
     assert [image[0] for image in submitted_images] == [frame.frame_id for frame in selection]
-    assert result.review_frames == tuple(_create_frame(index) for index in range(1, 31))
+    assert result.review_frames == tuple(selection)
 
 
 def test_filtered_frame_skips_later_stages(monkeypatch):
@@ -345,10 +344,10 @@ async def test_runtime_logs_counts_and_preserves_review_frames(
     passed_filter = NoTextFilterResult(not has_qualified_frames, 2, 2, [], None)
     passed_edge = EdgeFilterResult(False, (0, 2), 2, 2, .03, 4, 2., 10, 20, 10, 40, 0, 0, [])
     recognizer = _create_recognizer(monkeypatch, passed_filter, passed_edge)
-    submitted_counts = []
+    submitted_frame_ids = []
 
     def recognize_images(images):
-        submitted_counts.append(len(images))
+        submitted_frame_ids.extend(image[0] for image in images)
         return [{"blocks": []} for image in images]
 
     async def run_operation(callback, *arguments):
@@ -392,21 +391,23 @@ async def test_runtime_logs_counts_and_preserves_review_frames(
         capture_start_time=0.0,
         capture_summary={},
     )
-    frames = tuple(_create_frame(index).camera_frame for index in range(1, 31))
+    frames = tuple(_create_frame(index, 10.0 + (index - 1) / 8).camera_frame for index in range(1, 31))
     with caplog.at_level(log_level, logger=MachineRuntime.__module__):
         await runtime.run_ocr_pipeline(cycle, frames)
 
-    # 两种情况都保留全部原始帧供复核。
+    # 有合格帧时只保留送检帧，否则从延迟到达的首帧起连续保留三秒。
     assert events[0].event_type == EventType.OCR_COMPLETED
-    assert tuple(frame.camera_frame for frame in events[0].payload.review_frames) == frames
+    review_frames = events[0].payload.review_frames
     if has_qualified_frames:
-        assert submitted_counts == [24]
+        assert len(submitted_frame_ids) == 24
+        assert [frame.frame_id for frame in review_frames] == submitted_frame_ids
         assert "初筛保留：30张，进入OCR：24张，处理耗时合计：" in caplog.text
         assert "OCR开始识别 machine_id=machine-1 cycle_id=cycle-1，图片：24张" in caplog.text
         assert "OCR识别完成，文字：0条，耗时：" in caplog.text
         assert events[0].payload.review_reason is not None
     else:
-        assert submitted_counts == []
+        assert submitted_frame_ids == []
+        assert tuple(frame.camera_frame for frame in review_frames) == frames[:25]
         assert "初筛保留：0张，进入OCR：0张，处理耗时合计：" in caplog.text
         assert "跳过OCR" in caplog.text
 

@@ -1364,6 +1364,9 @@ class MachineRuntime:
             await self.handle_cycle_failure(cycle, "本轮未采集到图像", event=event, detail="；".join(capture_details))
             return
 
+        # 有效采图完成后独立登记断帧，不等待审计写库。
+        self._record_capture_gap(cycle, event)
+
         # 通知界面图像采集完成。
         if self.notify_cycle_progress is not None:
             self.notify_cycle_progress(
@@ -1393,6 +1396,48 @@ class MachineRuntime:
                 cycle.cycle_id,
             )
         )
+
+    def _record_capture_gap(self, cycle: Cycle, event: RuntimeEvent) -> None:
+        """为已完成采集的周期提交断帧异常事件。
+
+        Args:
+            cycle: 至少采到一张有效图的周期及采集统计。
+            event: 本轮成功交付采集结果的事件。
+
+        Returns:
+            None，超过或达到门槛时已提交后台审计。
+        """
+        capture_stats = cycle.capture_summary
+        capture_fps = capture_stats.get("target_capture_fps")
+        max_gap_ms = capture_stats.get("max_capture_gap_ms", 0)
+        gap_limit_ms = 1000 if capture_fps is None else max(1000, 3000 / capture_fps)
+        if max_gap_ms < gap_limit_ms:
+            return
+
+        # 随异常记录保存定位取流停顿所需的帧率与坏帧统计。
+        target_fps = "未配置" if capture_fps is None else f"{capture_fps:g} FPS"
+        detail = (
+            f"最长缺帧间隔：{max_gap_ms:g} ms；判定阈值：{gap_limit_ms:g} ms；目标帧率：{target_fps}；"
+            f"接收帧数：{capture_stats.get('received_frame_count', 0)}；"
+            f"异常帧数：{capture_stats.get('abnormal_image_count', 0)}；"
+            f"丢包帧：{capture_stats.get('packet_loss_frame_count', 0)} 张；"
+            f"丢包：{capture_stats.get('lost_packet_count', 0)} 个；"
+            f"Mono8 长度异常：{capture_stats.get('invalid_payload_frame_count', 0)} 张"
+        )
+        audit_task = asyncio.create_task(
+            run_blocking_operation(
+                self.database.save_abnormal_event,
+                "相机采集中途断帧",
+                create_time=time.time(),
+                machine_id=cycle.machine_id,
+                cycle_id=cycle.cycle_id,
+                event_type=event.event_type,
+                event_id=event.event_id,
+                detail=detail,
+            )
+        )
+        self.background_audit_tasks.add(audit_task)
+        audit_task.add_done_callback(self.handle_background_audit_finished)
 
     async def handle_capture_failed(self, cycle_context: CycleContext, event: RuntimeEvent) -> None:
         """处理本轮参数拒绝或相机采集故障。
@@ -2595,9 +2640,12 @@ class MachineRuntime:
         # 只有当前周期仍在运行时才发送 OCR 结果。
         if cycle.state == CycleState.RUNNING:
             if event_type == EventType.OCR_COMPLETED:
-                # 正常生产只留正式字证据；文字复核和调试报告仍需全套原图。
-                if screening is not None and debug_writer is None and result.review_reason is None:
-                    self.frame_screening_worker.retain_evidence_frames(screening, result.selected_frames)
+                # 调试报告关闭时，只为本轮实际要保存的证据保留原图预算。
+                if screening is not None and debug_writer is None:
+                    evidence_frames = (
+                        result.review_frames if result.review_reason is not None else result.selected_frames
+                    )
+                    self.frame_screening_worker.retain_evidence_frames(screening, evidence_frames)
 
                 # 记录从受理START到本轮OCR结果返回的总耗时。
                 start_to_ocr_result_ms = (
@@ -2751,19 +2799,12 @@ class MachineRuntime:
         if ocr_result.review_reason is not None:
             review_reasons.append(ocr_result.review_reason)
 
-        # 采集中途或末尾持续缺帧时保留识别结果，低帧率机台按三个正常帧周期放宽门槛。
-        capture_fps = cycle.capture_summary.get("target_capture_fps")
-        max_gap_ms = cycle.capture_summary.get("max_capture_gap_ms", 0)
-        gap_limit_ms = 1000 if capture_fps is None else max(1000, 3000 / capture_fps)
-        if max_gap_ms >= gap_limit_ms:
-            review_reasons.append("相机采集中途断帧")
-
         if final_frequency is None:
             review_reasons.append("缺少频率")
         needs_review = bool(review_reasons)
         review_reason = "；".join(review_reasons) if review_reasons else None
 
-        # 根据是否需要人工复核，选择要保存的证据图片。
+        # 按 OCR 复核原因选择要保存的皮带证据。
         if ocr_result.review_reason is not None:
             evidence_frames = ocr_result.review_frames
         else:

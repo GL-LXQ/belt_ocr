@@ -120,13 +120,15 @@ async def test_failed_rerun_is_not_an_auto_candidate_and_new_revision_is_unique(
     assert records.get_record(record.cycle_id)["record"]["reviewed_at"] is None
 
 
-def test_auto_candidate_scan_uses_known_reasons_and_finish_range(archive):
+def test_auto_candidate_scan_uses_ocr_reasons_and_finish_range(archive):
     database, _, reviews = archive
     now = datetime.now(timezone.utc)
     for cycle_id, days, reason in (
         ("too-old", 31, "初筛无合格图片"),
         ("older", 10, "无法确定文字方向"),
-        ("newer", 1, "相机采集中途断帧；缺少频率"),
+        ("newer", 1, "缺少 8位；相机采集中途断帧；缺少频率"),
+        ("capture-gap", 1, "相机采集中途断帧"),
+        ("capture-gap-and-frequency", 1, "相机采集中途断帧；缺少频率"),
         ("frequency", 1, "缺少频率"),
         ("unknown", 1, "历史原因"),
         ("normal", 1, None),

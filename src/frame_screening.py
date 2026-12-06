@@ -461,7 +461,7 @@ class FrameScreeningWorker:
 
         Args:
             context: 已完成初筛的周期上下文。
-            selected_frames: 文字终选从本轮周期帧中选出的证据帧。
+            selected_frames: 本轮要保存的正式字证据帧或复核证据帧。
 
         Returns:
             None，剩余证据预算由周期回收时归还。

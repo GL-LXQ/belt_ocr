@@ -56,6 +56,20 @@ TEXT_CATEGORY_ORDER = {
 }
 
 LONG_TEXT_SYMBOL_REPLACEMENTS = str.maketrans({"×": "X"})
+REVIEW_WINDOW_MS = 3000
+
+
+def _select_review_frames(
+    cycle_frames: tuple[CycleFrame, ...], qualified_frames: tuple[CycleFrame, ...] = ()
+) -> tuple[CycleFrame, ...]:
+    """按采集顺序保留首帧起三秒内的原图及需要补入的 DET 帧。"""
+    # DET 输入引用同一批原图，用对象身份区分相机帧号重复的原图。
+    window_end = cycle_frames[0].captured_monotonic + REVIEW_WINDOW_MS / 1000
+    qualified_frame_ids = {id(frame) for frame in qualified_frames}
+    return tuple(
+        frame for frame in cycle_frames
+        if frame.captured_monotonic <= window_end or id(frame) in qualified_frame_ids
+    )
 
 
 def normalize_text(text: str) -> str:
@@ -506,14 +520,13 @@ class TextRecognizer:
             cycle_frames: 本轮整理后的全部周期帧。
 
         Returns:
-            OCRResult：全部原始周期帧进入人工复核，结果原因标记为“初筛无合格图片”。
+            OCRResult：首帧起三秒内的原图进入复核，原因标记为“初筛无合格图片”。
         """
-        # 将本轮全部周期帧留给人工复核。
         return OCRResult(
             recognized_lines=(),
             selected_frames=(),
             line_frame_ids=(),
-            review_frames=cycle_frames,
+            review_frames=_select_review_frames(cycle_frames),
             review_reason="初筛无合格图片",
         )
 
@@ -582,7 +595,7 @@ class TextRecognizer:
                     ):
                         raise OCRProcessingError("模型文字行缺少 text 字符串")
 
-        # 方向无法确定时，跳过文字终选并保留本周期全部原始图片。
+        # 方向无法确定时，保留首帧起三秒原图，并补入跨窗的 DET 帧。
         direction_review_reason = "无法确定文字方向"
         if any(
             image_result.get("review_reason") == direction_review_reason
@@ -595,7 +608,7 @@ class TextRecognizer:
                 recognized_lines=(),
                 selected_frames=(),
                 line_frame_ids=(),
-                review_frames=cycle_frames,
+                review_frames=_select_review_frames(cycle_frames, result_frames),
                 review_reason=direction_review_reason,
             )
 
@@ -611,10 +624,10 @@ class TextRecognizer:
         # 终选只关联胜出文字的证据帧。
         result = self.generate_final_text_and_images(frame_results, result_frames, ocr_debug=ocr_debug)
 
-        # OCR 需要复核时，按采集顺序保留本轮全部原图。
+        # 文字终选需要复核时，只保留实际进入 DET 的原图。
         if result.review_reason:
             logger.debug("文字终选需要人工复核：%s", result.review_reason, extra={"cycle_id": cycle_id})
-            return replace(result, review_frames=cycle_frames)
+            return replace(result, review_frames=result_frames)
         return result
 
     def _filter_frame_for_ocr(
