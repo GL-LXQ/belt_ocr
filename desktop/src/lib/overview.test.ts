@@ -51,19 +51,12 @@ describe('三工位检测总览', () => {
   })
 
   it.each([
-    { needs_review: false, reviewed_at: null, model_reviewed: false, expected: 'empty', pending: false },
-    {
-      needs_review: true,
-      reviewed_at: '2026-02-01T10:00:00Z',
-      model_reviewed: false,
-      expected: 'empty',
-      pending: false,
-    },
-    { needs_review: true, reviewed_at: null, model_reviewed: false, expected: 'missing', pending: true },
-    { needs_review: true, reviewed_at: null, model_reviewed: true, expected: 'missing', pending: false },
+    { needs_review: false, reviewed_at: null, expected: 'empty' },
+    { needs_review: true, reviewed_at: '2026-02-01T10:00:00Z', expected: 'empty' },
+    { needs_review: true, reviewed_at: null, expected: 'missing' },
   ])(
-    '频率留空按同一复核状态展示，模型已预审不再标为单机待复核 %j',
-    ({ needs_review, reviewed_at, model_reviewed, expected, pending }) => {
+    '频率留空按同一复核状态展示，热缓存与冷启动一致 %j',
+    ({ needs_review, reviewed_at, expected }) => {
       const summary = overviewFixture()
       summary.slots[0].latest_record = {
         ...summary.slots[2].latest_record!,
@@ -71,7 +64,6 @@ describe('三工位检测总览', () => {
         final_frequency_hz: null,
         needs_review,
         reviewed_at,
-        model_reviewed,
       }
       const machine = runtimeMachine('5', { status: 'offline' })
       for (const cycles of [
@@ -82,7 +74,7 @@ describe('三工位检测总览', () => {
         expect(slot).toMatchObject({
           frequencyStatus: expected,
           frequencyHz: null,
-          needsReview: pending,
+          needsReview: expected === 'missing',
         })
       }
     },

@@ -307,12 +307,12 @@ describe('历史组合查询参数', () => {
     expect(records.filters.value.additional_text_conditions).toHaveLength(1)
   })
 
-  it.each(['pending', 'model_reviewed'])('读取路由状态 %s 和机台参数，切换状态时清理旧参数', async (status) => {
+  it('读取路由携带的 review_status 与 machine_id 参数自动筛选，切换状态时清理旧参数', async () => {
     const router = createRouter({
       history: createMemoryHistory(),
       routes: [{ path: '/history', component: { template: '<div />' } }],
     })
-    await router.push({ path: '/history', query: { review_status: status, machine_id: '2' } })
+    await router.push({ path: '/history', query: { review_status: 'pending', machine_id: '2' } })
     await router.isReady()
 
     let routedRecords!: ReturnType<typeof useRecords>
@@ -328,11 +328,11 @@ describe('历史组合查询参数', () => {
     await flushPromises()
 
     const latest = requests.filter((url) => url.pathname.endsWith('/records')).at(-1)!
-    expect(latest.searchParams.get('review_status')).toBe(status)
+    expect(latest.searchParams.get('review_status')).toBe('pending')
     expect(latest.searchParams.get('machine_id')).toBe('2')
     expect(latest.searchParams.has('start_date')).toBe(false)
     expect(latest.searchParams.has('end_date')).toBe(false)
-    expect(routedRecords.applied.value.review_status).toBe(status)
+    expect(routedRecords.applied.value.review_status).toBe('pending')
 
     await routedRecords.selectReviewStatus('')
     await flushPromises()

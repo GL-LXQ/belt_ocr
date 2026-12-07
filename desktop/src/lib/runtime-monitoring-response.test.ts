@@ -10,15 +10,12 @@ import {
   lastUpdate,
   runtime,
   monitoringRequestPending,
-  modelReviewRequestPending,
-  runtimeStopDialog,
-  startModelReview,
   runtimeError,
 } from '../composables/useRuntime'
 import type { Snapshot } from './types'
 
 const connections: Promise<void>[] = []
-const mutations: Promise<unknown>[] = []
+const mutations: Promise<void>[] = []
 const pendingCleanup: (() => void)[] = []
 
 /** 创建完整测试快照。Args: sequence 为序号。Returns: Snapshot，包含空机器和周期列表。 */
@@ -74,10 +71,7 @@ function installTransport(delivery: 'response' | 'body' = 'response', rejectNewS
   // 使用真实 api、Response 和流解析，仅替换网络传输。
   const fetch = vi.fn((input: string, options: RequestInit = {}) => {
     const url = new URL(input)
-    if (
-      url.pathname.startsWith('/api/v1/monitoring/') ||
-      url.pathname === '/api/v1/model-review/start'
-    ) {
+    if (url.pathname.startsWith('/api/v1/monitoring/')) {
       if (++monitoringRequests === 1) return responsePromise
       return Promise.resolve(new Response(JSON.stringify(createEnvelope(makeSnapshot(2)))))
     }
@@ -111,11 +105,10 @@ function installTransport(delivery: 'response' | 'body' = 'response', rejectNewS
   vi.stubGlobal('fetch', fetch)
 
   // 让测试显式决定已经提交的操作何时返回。
-  const settle = (snapshot: Snapshot, message = '', blocker?: string) => {
+  const settle = (snapshot: Snapshot, message = '') => {
     if (settled) return
     settled = true
-    const data = blocker ? { blocker, snapshot } : snapshot
-    const payload = JSON.stringify({ success: !message, data, message })
+    const payload = JSON.stringify({ success: !message, data: snapshot, message })
     if (delivery === 'body') {
       bodyController.enqueue(new TextEncoder().encode(payload))
       bodyController.close()
@@ -152,8 +145,6 @@ beforeEach(() => {
   runtime.value = null
   runtimeError.value = ''
   monitoringRequestPending.value = false
-  modelReviewRequestPending.value = false
-  runtimeStopDialog.value = null
   lastUpdate.value = null
 })
 
@@ -339,25 +330,5 @@ describe('监测响应连接归属', () => {
     expect(runtime.value).toBe(currentSnapshot)
     expect(lastUpdate.value).toBe(currentUpdate)
     expect(monitoringRequestPending.value).toBe(false)
-  })
-
-  it('旧后端的迟到预审冲突不覆盖新快照或打开停止弹窗', async () => {
-    const transport = installTransport('body')
-    await connectBackend('old.test')
-    const mutation = startModelReview(['cycle-1'])
-    mutations.push(mutation)
-    expect(modelReviewRequestPending.value).toBe(true)
-    disconnectRuntime()
-    await connectBackend('new.test')
-    transport.settle(
-      { ...makeSnapshot(91), status: 'running', running: true },
-      '监测正在进行中。',
-      'monitoring_active',
-    )
-
-    expect(await mutation).toBe(false)
-    expect(runtime.value?.sequence).toBe(1)
-    expect(runtimeStopDialog.value).toBeNull()
-    expect(modelReviewRequestPending.value).toBe(false)
   })
 })

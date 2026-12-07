@@ -11,7 +11,7 @@ from pydantic import JsonValue
 from starlette.responses import ContentStream, JSONResponse, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from src.api.models import ApiResult, RuntimeConflict, RuntimeSnapshot
+from src.api.models import ApiResult
 from src.result import Result
 
 
@@ -29,14 +29,6 @@ def make_response(result: Result, failure_status: int = 400) -> JSONResponse:
         JSONResponse(...)  # 包含 success、data 和 message 的统一响应
     """
     content = ApiResult[JsonValue].model_validate(jsonable_encoder(result)).model_dump(mode="json")
-    return JSONResponse(content, status_code=200 if result.success else failure_status)
-
-
-def make_runtime_response(result: Result, failure_status: int = 400) -> JSONResponse:
-    """按成功快照或结构化互斥冲突序列化运行命令结果。"""
-    content = ApiResult[RuntimeSnapshot | RuntimeConflict].model_validate(
-        jsonable_encoder(result),
-    ).model_dump(mode="json")
     return JSONResponse(content, status_code=200 if result.success else failure_status)
 
 

@@ -57,48 +57,6 @@ describe('historySummary 历史摘要与详情分槽', () => {
     expect(summary.missingLabels).toEqual(['缺3位', '缺2位'])
   })
 
-  it('模型已预审记录优先展示预审建议，仅在搜中原 OCR 时返回命中提示', () => {
-    const suggested = createRecord({
-      needs_review: true,
-      recognized_lines: ['ORIGINALB01', '7000001A'],
-      recognized_items: [
-        { category: 'long', text: 'ORIGINALB01' },
-        { category: '8', text: '7000001A' },
-      ],
-      model_review_suggestion: {
-        revision: 'rev-1',
-        model_id: 'mock',
-        items: [
-          { category: 'long', text: 'ACCEPTSEVENTH' },
-          { category: '8', text: '7000007B' },
-        ],
-        retained_filenames: ['7.bmp'],
-      },
-    })
-    const idleSummary = buildRecordSummary(suggested)
-    expect(idleSummary).toMatchObject({
-      mode: 'slots',
-      longText: 'ACCEPTSEVENTH',
-      displaySerial: '7000007B',
-      highlightSearch: false,
-      originalSearchHit: null,
-      tooltip: '模型预审：ACCEPTSEVENTH · 7000007B\n原 OCR：ORIGINALB01 · 7000001A',
-    })
-
-    const search = createHistorySearch({
-      text_query: '',
-      text_length: '',
-      additional_text_conditions: [{ length: '8', text: '00001a' }],
-    })
-    const hitSummary = buildRecordSummary(suggested, search)
-    expect(hitSummary.originalSearchHit?.segments).toEqual([
-      { text: 'ORIGINALB01', matched: false },
-      { text: ' · ', matched: false },
-      { text: '70', matched: false },
-      { text: '00001A', matched: true },
-    ])
-  })
-
   it('非标准纯文本回退为单行摘要，空结果返回 empty 模式', () => {
     const plain = buildRecordSummary(
       createRecord({

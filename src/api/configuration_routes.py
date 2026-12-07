@@ -8,7 +8,7 @@ from fastapi import APIRouter, Request
 from pydantic import JsonValue
 from starlette.responses import JSONResponse
 
-from src.config_util import AppConfig, ModelReviewSettings
+from src.config_util import AppConfig
 from src.debug.cycle_debug_report import ensure_debug_report_index, resolve_debug_report_settings
 from src.api.models import ApiResult, ConfigurationSaveInput
 from src.api.responses import make_response
@@ -135,11 +135,6 @@ def create_configuration_router() -> APIRouter:
                 "message": "配置已保存，下次开始监测时生效。",  # 生效提示
             })
         """
-        host = request.app.state.runtime_host
-        loop = asyncio.get_running_loop()
-        model_fields = ModelReviewSettings.model_fields
-        saves_model_settings = any(f"model_review.{name}" in configuration_input.settings for name in model_fields)
-
         def save_configuration_draft() -> Result:
             """调用配置服务保存草稿并生成成功提示。
 
@@ -164,23 +159,14 @@ def create_configuration_router() -> APIRouter:
                 expected_revision=configuration_input.revision,
             )
 
-            # 原子保存成功后在命令闸口内投递生效设置，客户端断开也会完成通知。
-            if saves_model_settings:
-                model_settings = ModelReviewSettings.model_construct(**{
-                    name: snapshot["settings"][f"model_review.{name}"] for name in model_fields
-                })
-                loop.call_soon_threadsafe(host.apply_model_review_settings, model_settings)
-
             if snapshot["restart_required"]:
                 message = "SDK 路径已保存，请完全退出并重新打开软件后再启动监测。"
-            elif saves_model_settings:
-                message = "配置已保存，自动预审设置已生效，监测参数下次启动监测时生效。"
             else:
                 message = "配置已保存，下次启动监测时生效。"
             return Result.ok(snapshot, message)
 
         # 将配置保存交给运行宿主保护。
-        configuration_result = await host.run_mutation(save_configuration_draft)
+        configuration_result = await request.app.state.runtime_host.run_mutation(save_configuration_draft)
         return make_configuration_response(configuration_result)
 
     @router.get("/configuration/debug-report-path", response_model=ApiResult[JsonValue])

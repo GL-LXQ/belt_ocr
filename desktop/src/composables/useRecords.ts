@@ -15,7 +15,7 @@ import { api, query } from '../lib/api'
 import { useRequest } from './useRequest'
 import type { RecordFilters, RecordMachine, RecordPage } from '../lib/types'
 
-const VALID_REVIEW_STATUSES = new Set(['normal', 'pending', 'model_reviewed', 'reviewed'])
+const VALID_REVIEW_STATUSES = new Set(['normal', 'pending', 'reviewed'])
 const ALPHANUMERIC_PATTERN = /^[A-Za-z0-9]+$/
 export const DEFAULT_HISTORY_RANGE_DAYS = 7
 

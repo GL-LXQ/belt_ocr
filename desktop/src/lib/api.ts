@@ -6,7 +6,6 @@ export class ApiError extends Error {
     message: string,
     public status: number,
     public field?: string,
-    public data?: unknown,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -54,12 +53,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
     // 兼容业务字段错误和请求模型的字段错误列表。
     const issue = result.data?.errors?.[0]
     const field = (result.data?.field || issue?.field)?.replace(/^body\./, '')
-    throw new ApiError(
-      result.message || `请求失败（${response.status}）`,
-      response.status,
-      field,
-      result.data,
-    )
+    throw new ApiError(result.message || `请求失败（${response.status}）`, response.status, field)
   }
   return result.data
 }

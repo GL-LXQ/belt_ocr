@@ -113,7 +113,6 @@ export function formatOcrDetailText(
 export const reviewLabels: Record<string, string> = {
   normal: '正常',
   pending: '待复核',
-  model_reviewed: '模型已预审',
   reviewed: '已复核',
 }
 export const stageLabels: Record<string, string> = {

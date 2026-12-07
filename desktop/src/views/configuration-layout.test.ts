@@ -42,9 +42,6 @@ const settings: Configuration = {
   ocr_result_timeout_ms: 5000,
   'ocr.final_text_min_confidence': 0.9,
   'ocr.worker_count': 3,
-  'model_review.auto_enabled': false,
-  'model_review.start_time': '22:00',
-  'model_review.end_time': '06:00',
   max_cycle_open_ms: 15000,
   'logging.log_level': 'INFO',
   database_path: '/private/measurements.db',
@@ -84,14 +81,13 @@ describe('系统配置分区布局', () => {
 
     // 页面采用左侧目录加右侧限宽卡片流，所有配置卡片共用一个保存表单。
     const sections = wrapper.findAll('section.configuration-section')
-    expect(wrapper.findAll('.panel')).toHaveLength(7)
+    expect(wrapper.findAll('.panel')).toHaveLength(6)
     expect(wrapper.findAll('form')).toHaveLength(1)
     expect(wrapper.find('.parameter-card, .configuration-card-content').exists()).toBe(false)
-    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(7)
+    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(6)
     expect(sections.map((section) => section.get('h2').text())).toEqual([
       '相机采集',
       '识别与周期',
-      '大模型复核',
       'IO 通信',
       '频率采集',
       '设备环境',
@@ -100,14 +96,13 @@ describe('系统配置分区布局', () => {
     expect(wrapper.findAll('.configuration-nav-item').map((item) => item.text())).toEqual([
       '相机采集',
       '识别与周期',
-      '大模型复核',
       'IO 通信',
       '频率采集',
       '设备环境',
       '只读运行参数',
     ])
-    expect(sections.slice(0, 5).map((section) => section.findAll('.el-form-item').length)).toEqual([
-      6, 7, 3, 4, 13,
+    expect(sections.slice(0, 4).map((section) => section.findAll('.el-form-item').length)).toEqual([
+      6, 7, 4, 13,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(
@@ -118,12 +113,12 @@ describe('系统配置分区布局', () => {
       expect(label.text()).not.toBe('')
       expect(wrapper.find('[id="' + label.attributes('for') + '"]').exists()).toBe(true)
     }
-    expect(wrapper.findAll('.config-icon')).toHaveLength(7)
+    expect(wrapper.findAll('.config-icon')).toHaveLength(6)
     expect(wrapper.find('.config-icon button').exists()).toBe(false)
     expect(wrapper.get('[aria-label="设备环境"] h2').text()).toBe('设备环境')
 
     // 频率上下限相邻且保留各自的输入标签，增益不添加未经确认的单位。
-    expect(sections[4]!.findAll('input').map((input) => input.attributes('id'))).toEqual([
+    expect(sections[3]!.findAll('input').map((input) => input.attributes('id'))).toEqual([
       'minimum_frequency_hz',
       'maximum_frequency_hz',
       'start_ignore_ms',
@@ -193,42 +188,6 @@ describe('系统配置分区布局', () => {
       ...editableSettings,
       modbus_serial_port: 'COM8',
     })
-  })
-
-  it('保存跨午夜预审窗口并提示立即生效，监测活跃时锁定三项设置', async () => {
-    wrapper = mount(ConfigurationView)
-    await flushPromises()
-    const card = wrapper.get('[aria-label="大模型复核"]')
-    const start = card.get<HTMLInputElement>('[id="model_review.start_time"]')
-    const end = card.get<HTMLInputElement>('[id="model_review.end_time"]')
-    const enabled = card.get('[role="switch"]')
-    expect(start.element.value).toBe('22:00')
-    expect(end.element.value).toBe('06:00')
-
-    await enabled.trigger('click')
-    await start.setValue('21:30')
-    const saved = {
-      ...settings,
-      'model_review.auto_enabled': true,
-      'model_review.start_time': '21:30',
-    }
-    vi.mocked(api).mockResolvedValueOnce({ settings: saved, revision: 'revision-2' })
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    const [path, request] = vi.mocked(api).mock.calls.at(-1)!
-    expect(path).toBe('/configuration')
-    expect(JSON.parse(request!.body as string).settings).toMatchObject({
-      'model_review.auto_enabled': true,
-      'model_review.start_time': '21:30',
-      'model_review.end_time': '06:00',
-    })
-    expect(wrapper.get('[role="status"]').text()).toContain('大模型自动复核设置已生效')
-
-    runtime.value = { running: true } as Snapshot
-    await nextTick()
-    expect(start.element.disabled).toBe(true)
-    expect(end.element.disabled).toBe(true)
-    expect(enabled.attributes('disabled')).toBeDefined()
   })
 
   it('方案 A 双栏布局：联动子面板聚合开关与从属参数，目录支持定位与修改标点', async () => {

@@ -15,7 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from scripts import backup_cycles, import_demo_data, upgrade_cycle_months
+from scripts import backup_cycles, import_demo_data
 from src.api.app import create_app
 from src.config_util import AppConfig, read_configuration_settings
 from src.database import Database, initialize_database_schema
@@ -777,47 +777,3 @@ def test_incompatible_month_is_rejected_before_query_or_write(installation):
         response = client.put("records/earlier/frequency", json={"reviewed_frequency_hz": "120"})
         assert response.status_code == 409 and "2026-10" in response.json()["message"]
     assert month_path.read_bytes() == original_data
-
-
-def test_upgrade_v3_month_keeps_records_evidence_and_fts(installation):
-    database, _ = installation
-    repo = database.cycle_record_repo
-    record = write_cycle(database, "v3-pending", "2026-09-15T12:00:00+00:00", pending=True)
-    month_path = repo.find_record_month(record.cycle_id)
-
-    # 还原升级前的表结构，保留真实采集记录和 FTS 触发器。
-    with closing(sqlite3.connect(month_path)) as connection, connection:
-        connection.execute("DROP INDEX idx_cycle_records_model_review_finish_cycle")
-        connection.execute("ALTER TABLE cycle_records DROP COLUMN model_review_error")
-        connection.execute("ALTER TABLE cycle_records DROP COLUMN model_review_suggestion")
-        connection.execute("PRAGMA user_version = 3")
-    with pytest.raises(MonthSchemaError):
-        repo.get_record(record.cycle_id)
-
-    assert upgrade_cycle_months.upgrade_cycle_month(month_path)
-    assert not upgrade_cycle_months.upgrade_cycle_month(month_path)
-    service = CycleRecordService(repo)
-    assert service.list_records(text_query="1234567A")["total"] == 1
-    pending = service.get_record(record.cycle_id)["record"]
-    assert pending["model_review_suggestion"] is pending["model_review_error"] is None
-    assert {path.name for path in record.evidence_directory.iterdir()} == {"1.jpg", "2.jpg"}
-    write_cycle(database, "v4-new", "2026-09-16T12:00:00+00:00")
-    assert service.list_records(text_query="1234567A")["total"] == 2
-
-
-def test_upgrade_rolls_back_a_month_when_index_creation_fails(tmp_path, monkeypatch):
-    month_path = tmp_path / "2026-09.sqlite3"
-    with closing(sqlite3.connect(month_path)) as connection, connection:
-        connection.execute("CREATE TABLE cycle_records (cycle_id TEXT PRIMARY KEY)")
-        connection.execute("INSERT INTO cycle_records VALUES ('kept')")
-        connection.execute("PRAGMA user_version = 3")
-
-    def fail_index(_connection):
-        raise sqlite3.OperationalError("simulated index error")
-
-    monkeypatch.setattr(CycleRecordRepo, "create_model_review_index", staticmethod(fail_index))
-    with pytest.raises(sqlite3.OperationalError, match="simulated index error"):
-        upgrade_cycle_months.upgrade_cycle_month(month_path)
-    with closing(sqlite3.connect(month_path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
-        assert connection.execute("SELECT * FROM cycle_records").fetchall() == [("kept",)]

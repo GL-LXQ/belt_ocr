@@ -109,12 +109,6 @@ io:
   modbus_reconnect_interval_ms: 1000      # 确认 IO 通信中断后，再次尝试读取的等待间隔，单位毫秒。
   io_failure_confirm_ms: 1000     # IO 中断确认期限，也是启动首读的重试窗口，单位毫秒。
 
-# 模型预审时段
-model_review:
-  auto_enabled: false  # 启用本机模拟自动预审。
-  start_time: "22:00"  # 本地起止时间，支持跨午夜。
-  end_time: "06:00"
-
 # 日志配置
 logging:
   log_level: DEBUG    # INFO（正式生产推荐）、DEBUG（开发排查）、WARNING、ERROR、CRITICAL

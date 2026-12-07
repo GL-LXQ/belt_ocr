@@ -1096,62 +1096,6 @@ def test_configuration_api_reports_unavailable_file_and_preserves_failed_save(co
     assert "未找到配置文件" in missing.json()["message"]
 
 
-def test_model_review_settings_round_trip_and_take_effect_on_save(configuration_api):
-    """验证配置立即发布，并能从保存后的 YAML 读取严格时分文本。"""
-    client, host, service = configuration_api
-    route = "/api/v1/configuration"
-    original = client.get(route).json()["data"]
-
-    for updates, field in (
-        ({"model_review.start_time": "9:00"}, "model_review.start_time"),
-        ({"model_review.start_time": "24:00"}, "model_review.start_time"),
-        ({"model_review.end_time": "22:00"}, "model_review.end_time"),
-        ({"model_review.auto_enabled": 1}, "model_review.auto_enabled"),
-    ):
-        rejected = client.put(route, json={"settings": updates, "revision": original["revision"]})
-        assert rejected.status_code == 400
-        assert rejected.json()["data"]["field"] == field
-
-    updates = {"model_review.auto_enabled": True, "model_review.start_time": "21:30", "model_review.end_time": "06:15"}
-    accepted = client.put(route, json={"settings": updates, "revision": original["revision"]})
-    assert accepted.status_code == 200
-    assert "自动预审设置已生效" in accepted.json()["message"]
-    assert host.snapshot()["model_review_settings"] == {
-        "auto_enabled": True, "start_time": "21:30", "end_time": "06:15",
-    }
-    reread = client.get(route).json()["data"]["settings"]
-    assert {name: reread[name] for name in updates} == updates
-    assert 'start_time: "21:30"' in service.configuration_path.read_text(encoding="utf-8")
-
-
-def test_empty_model_review_section_uses_defaults_and_allows_other_saves(tmp_path, monkeypatch, caplog):
-    """空预审段落按默认值启动，且允许保存其他设置。"""
-    create_configuration_file(tmp_path)
-    configuration_path = tmp_path / "config.yaml"
-    with configuration_path.open("a", encoding="utf-8") as output:
-        output.write("model_review:\n")
-
-    monkeypatch.setattr(runtime_host_module, "HardwareOwnershipLock", nullcontext)
-    token = "c" * 32
-    with TestClient(
-        create_app(tmp_path, token=token),
-        base_url="http://127.0.0.1",
-        client=("127.0.0.1", 1),
-        headers={"Authorization": "Bearer " + token},
-        raise_server_exceptions=False,
-    ) as client:
-        settings = client.get("/api/v1/state").json()["data"]["model_review_settings"]
-        assert settings == {"auto_enabled": False, "start_time": "22:00", "end_time": "06:00"}
-        route = "/api/v1/configuration"
-        revision = client.get(route).json()["data"]["revision"]
-        saved = client.put(route, json={"settings": {"capture_timeout_ms": 4500}, "revision": revision})
-        assert saved.status_code == 200
-
-    assert "自动预审配置无效" not in caplog.text
-    assert load_config(tmp_path).capture_timeout_ms == 4500
-    assert yaml.safe_load(configuration_path.read_text(encoding="utf-8"))["model_review"] is None
-
-
 def test_sdk_path_validation_preserves_file_and_allows_unchanged_path(tmp_path):
     """验证 SDK 路径变更检查绑定文件，原路径不变时可保存其他参数。"""
     import pytest

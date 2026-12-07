@@ -115,7 +115,6 @@ function mountViewer(
     detail?: boolean
     active?: boolean
     selectable?: boolean
-    suggestionRevision?: string
     selectedImageIds?: string[]
     onFrequencyImage?: (image: EvidenceImage | null) => void
   } = {},
@@ -127,30 +126,6 @@ function mountViewer(
   wrappers.push(wrapper)
   return wrapper
 }
-
-it('只把与详情建议版本一致的推荐图交给预勾选', async () => {
-  respond = (url) => {
-    if (!url.searchParams.has('page')) return new Response(new Blob(['image']))
-    const page = evidencePage(8, 1, 'session-one', 6)
-    const revision = url.searchParams.get('suggestion_revision')
-    return success({
-      ...page,
-      suggestion_revision: revision === 'current' ? 'current' : null,
-      recommended_image_ids: ['1', '8'],
-    })
-  }
-  const wrapper = mountViewer({ detail: true, selectable: true, suggestionRevision: 'old' })
-  await flushPromises()
-  expect(wrapper.emitted('recommended')).toBeUndefined()
-  await wrapper.setProps({ suggestionRevision: 'current' })
-  await flushPromises()
-  expect(wrapper.emitted('recommended')).toEqual([[{ revision: 'current', imageIds: ['1', '8'] }]])
-  expect(
-    requests
-      .filter(({ url }) => url.searchParams.has('page'))
-      .map(({ url }) => url.searchParams.get('suggestion_revision')),
-  ).toEqual(['old', 'current'])
-})
 
 beforeEach(() => {
   configureApi('http://127.0.0.1:8765', 'evidence-token')

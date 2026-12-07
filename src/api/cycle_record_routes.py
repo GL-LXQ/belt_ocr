@@ -63,7 +63,7 @@ def create_cycle_record_router() -> APIRouter:
     @router.get("/records", response_model=ApiResult[RecordPageData], name="list_records")
     async def list_cycle_records(
         request: Request,
-        review_status: Literal["normal", "pending", "model_reviewed", "reviewed"] | None = None,
+        review_status: Literal["normal", "pending", "reviewed"] | None = None,
         machine_id: str | None = None,
         page: Annotated[int, Query(ge=1, le=1_000_000_000)] = 1,
         page_size: Annotated[int, Query(ge=1, le=200)] = 20,

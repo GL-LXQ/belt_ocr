@@ -9,7 +9,7 @@ import warnings
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import Response
 from PIL import Image, UnidentifiedImageError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from src.api.responses import ResourceStreamingResponse, make_response
 from src.async_utils import run_blocking_operation
@@ -44,8 +44,6 @@ class EvidencePageData(BaseModel):
     page: int
     page_size: int
     total_pages: int
-    recommended_image_ids: list[str] = Field(default_factory=list)
-    suggestion_revision: str | None = None
 
 
 class EvidencePageResponse(BaseModel):
@@ -101,7 +99,6 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
         request: Request,
         page: int = Query(1, ge=1),
         page_size: int = Query(24, ge=1, le=100),
-        suggestion_revision: str | None = Query(None, max_length=64),
     ):
         """读取证据目录，并返回当前页的图片编号、文件名和访问地址。
 
@@ -110,7 +107,6 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
             request: 当前 HTTP 请求。
             page: 从一开始的页码。
             page_size: 当前页最大图片数。
-            suggestion_revision: 详情正在使用的建议版本，匹配后推荐图优先。
 
         Returns:
             EvidencePageResponse(...)  # 图片身份、状态、数量与分页字段
@@ -121,16 +117,6 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
         if record is None:
             raise NotFoundError("周期记录不存在。")
         files, state = evidence_service.list_files(cycle_id, record)
-
-        # 只应用详情正在展示的建议，避免重跑时把新图与旧文字绑定。
-        recommendation_ids = []
-        applied_revision = None
-        suggestion = record.get("model_review_suggestion")
-        if suggestion is not None and suggestion["revision"] == suggestion_revision:
-            recommended_names = set(suggestion["retained_filenames"])
-            files.sort(key=lambda image: image.path.name not in recommended_names)
-            recommendation_ids = [image.image_id for image in files if image.path.name in recommended_names]
-            applied_revision = suggestion_revision
 
         # 单独查找该周期的表屏截图。
         frequency_file = evidence_service.find_frequency_image(cycle_id, record)
@@ -164,8 +150,6 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
             page=page,
             page_size=page_size,
             total_pages=total_pages,
-            recommended_image_ids=recommendation_ids,
-            suggestion_revision=applied_revision,
         ))
 
     @router.get("/records/{cycle_id}/evidence-directory", response_model=EvidenceDirectoryResponse)

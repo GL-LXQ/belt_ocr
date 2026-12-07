@@ -6,8 +6,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { configureApi } from '../lib/api'
 import { formatDate } from '../lib/format'
-import { runtime } from '../composables/useRuntime'
-import type { CycleRecord, EvidenceImage, Snapshot } from '../lib/types'
+import type { CycleRecord, EvidenceImage } from '../lib/types'
 import HistoryView from './HistoryView.vue'
 
 // 仅替换浮层挂载位置，保留标题槽、真实表单和证据组件。
@@ -197,7 +196,6 @@ beforeEach(() => {
 })
 afterEach(() => {
   wrappers.splice(0).forEach((wrapper) => wrapper.unmount())
-  runtime.value = null
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
 })
@@ -243,12 +241,11 @@ describe('历史页布局还原', () => {
     ])
   })
 
-  it('展示多选、序号、>8位、8位及基础列，待复核行突出显示并仅在底部显示总数', async () => {
+  it('展示序号、>8位、8位及基础列，待复核行突出显示并仅在底部显示总数', async () => {
     record = { ...record, final_frequency_hz: 52.1258, original_frequency_hz: 52.1258 }
     const wrapper = mountPage()
     await flushPromises()
     expect(wrapper.findAll('th').map((cell) => cell.text())).toEqual([
-      '',
       '序号',
       '机器',
       '时间',
@@ -259,7 +256,6 @@ describe('历史页布局还原', () => {
       '操作',
     ])
     expect(wrapper.findAll('tbody td').map((cell) => cell.text())).toEqual([
-      '',
       '1',
       record.machine_name,
       formatDate(record.finish_time),
@@ -763,9 +759,16 @@ describe('历史页布局还原', () => {
     ).toBe(true)
   })
 
-  it('确认弹窗按真实数量提示删除范围并改用危险色按钮', async () => {
+  it('单条确认冻结留图缩略图、删除数量和提交选择', async () => {
     const defaultRespond = respond
     respond = (url, options) => {
+      if (url.pathname === `${recordPath}/review`) {
+        record = { ...record, reviewed_at: record.finish_time }
+        return success({ retained_count: 1, deleted_count: 2, cleanup_pending: false })
+      }
+      if (url.pathname.startsWith(`${recordPath}/images/`)) {
+        return new Response(new Blob(['thumbnail'], { type: 'image/jpeg' }))
+      }
       if (!url.pathname.endsWith('/evidence')) return defaultRespond(url, options)
       return success({
         images: ['first', 'second', 'third'].map((imageId) => ({
@@ -786,7 +789,21 @@ describe('历史页布局还原', () => {
     // 三条证据只勾选第一条，确认弹窗需要说明剩余两条会被删除。
     await openRecord(wrapper)
     await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
+
+    // 确认期间底层选图变化也不影响已展示的确认快照。
+    const checkboxes = wrapper.findAll('.evidence-select-checkbox input')
+    await checkboxes[0]!.setValue(false)
+    await checkboxes[1]!.setValue(true)
+    await checkboxes[2]!.setValue(true)
     const confirmation = wrapper.findAll('[role="dialog"]').at(-1)!
+    expect(
+      confirmation.get('[aria-label="即将保留的证据图片"]').findAll('.authenticated-image'),
+    ).toHaveLength(1)
+    expect(
+      requests
+        .filter(({ url }) => url.pathname.startsWith(`${recordPath}/images/`))
+        .map(({ url }) => `${url.pathname}${url.search}`),
+    ).toEqual([`${recordPath}/images/first?thumbnail=true`])
     expect(confirmation.findAll('.review-confirm-counter').map((card) => card.text())).toEqual([
       '本周期图片3张',
       '保留图片1张',
@@ -798,6 +815,10 @@ describe('历史页布局还原', () => {
       .find((button) => button.text().includes('确认'))!
     expect(confirmButton.text()).toBe('确认完成并删除')
     expect(confirmButton.classes()).toContain('el-button--danger')
+    await confirmButton.trigger('click')
+    await flushPromises()
+    const submission = requests.find(({ url }) => url.pathname === `${recordPath}/review`)
+    expect(JSON.parse(String(submission?.options.body))).toEqual({ selected_image_ids: ['first'] })
   })
 
   it('保存时禁用两个入口，失败保留草稿并允许重试', async () => {
@@ -899,7 +920,7 @@ describe('历史页布局还原', () => {
       url.pathname === '/api/v1/records' ? pending.promise : defaultRespond(url, options)
     await wrapper.get('input[aria-label="搜索识别文字"]').setValue('FILTER1')
     await wrapper.get('form').trigger('submit')
-    expect(wrapper.findAll('th')).toHaveLength(9)
+    expect(wrapper.findAll('th')).toHaveLength(8)
     expect(wrapper.get('.history-view-button').attributes('disabled')).toBeDefined()
     expect(wrapper.get('.results-content').attributes('inert')).toBeDefined()
     expect(wrapper.get('.pagination').text()).toContain('共 1 条')
@@ -914,7 +935,7 @@ describe('历史页布局还原', () => {
     await wrapper.get('input[aria-label="搜索识别文字"]').setValue('FILTER2')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(wrapper.findAll('th')).toHaveLength(9)
+    expect(wrapper.findAll('th')).toHaveLength(8)
     expect(wrapper.get('[role="alert"]').text()).toContain('查询失败')
     expect(wrapper.get('.pagination').text()).toContain('共 0 条')
     expect(wrapper.get('.record-update-error').text()).toContain('显示上次查询结果')
@@ -1981,302 +2002,6 @@ describe('人工频率', () => {
     await flushPromises()
     await body.get('.evidence-detail-viewer').trigger('keydown', { key: 'r' })
     expect(body.get('[aria-label="翻转 180 度"]').attributes('aria-pressed')).toBe('true')
-  })
-})
-
-describe('历史页模型预审', () => {
-  const suggestion = {
-    revision: 'preview-first',
-    items: [{ category: 'long' as const, text: 'MOCK00001' }],
-    retained_filenames: ['frame-7.jpg'],
-    model_id: 'mock',
-  }
-  const snapshot: Snapshot = {
-    status: 'stopped',
-    running: false,
-    failure: '',
-    failure_summary: '',
-    cleanup_failed: false,
-    started_at: null,
-    sequence: 1,
-    machines: [],
-    cycles: [],
-    model_review_revision: 1,
-  }
-
-  it('只勾当前页未结案记录，换页或切换预审筛选时清空', async () => {
-    const defaultRespond = respond
-    const normal = { ...record, cycle_id: 'normal-record', needs_review: false }
-    const reviewed = { ...record, cycle_id: 'reviewed-record', reviewed_at: record.finish_time }
-    respond = (url, options) => {
-      if (url.pathname !== '/api/v1/records') return defaultRespond(url, options)
-      const page = Number(url.searchParams.get('page') ?? '1')
-      return success({
-        records:
-          page === 1 ? [record, normal, reviewed] : [{ ...record, cycle_id: 'another-page' }],
-        page,
-        page_size: 20,
-        total: 22,
-        total_pages: 2,
-        unavailable_months: [],
-      })
-    }
-    const wrapper = mountPage()
-    await flushPromises()
-    expect(
-      wrapper.get('[aria-label="勾选周期 normal-record"] input').attributes('disabled'),
-    ).toBeDefined()
-    expect(
-      wrapper.get('[aria-label="勾选周期 reviewed-record"] input').attributes('disabled'),
-    ).toBeDefined()
-    await wrapper.get('[aria-label="全选当前页待复核记录"] input').setValue(true)
-    expect(wrapper.get('.model-review-toolbar').text()).toContain('已选 1 条')
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
-    await wrapper.get('[aria-label="下一页"]').trigger('click')
-    await flushPromises()
-    expect(getButton(wrapper, '大模型复核').attributes('disabled')).toBeDefined()
-    await wrapper.get('[aria-label="勾选周期 another-page"] input').setValue(true)
-    await getButton(wrapper, '模型已预审').trigger('click')
-    await flushPromises()
-    expect(
-      requests
-        .filter(({ url }) => url.pathname === '/api/v1/records')
-        .at(-1)
-        ?.url.searchParams.get('review_status'),
-    ).toBe('model_reviewed')
-    expect(getButton(wrapper, '转为已复核').attributes('disabled')).toBeDefined()
-  })
-
-  it('仅缺频项可手动发起，并用后端任务快照刷新记录', async () => {
-    record = { ...record, review_reason: '缺少频率' }
-    const defaultRespond = respond
-    respond = (url, options) =>
-      url.pathname === '/api/v1/model-review/start'
-        ? success({
-            ...snapshot,
-            model_review_settings: { auto_enabled: true, start_time: '22:00', end_time: '06:00' },
-          })
-        : defaultRespond(url, options)
-    const wrapper = mountPage()
-    await flushPromises()
-    await wrapper.get('[aria-label="全选当前页待复核记录"] input').setValue(true)
-    await getButton(wrapper, '大模型复核').trigger('click')
-    await flushPromises()
-    const command = requests.find(({ url }) => url.pathname === '/api/v1/model-review/start')!
-    expect(JSON.parse(String(command.options.body))).toEqual({ cycle_ids: [record.cycle_id] })
-    expect(wrapper.get('.model-review-schedule').text()).toContain('开启 · 22:00–06:00')
-  })
-
-  it('按相同版本预勾推荐图，冻结留图缩略图并直接提交未改动的预填', async () => {
-    record = { ...record, model_review_suggestion: suggestion }
-    const defaultRespond = respond
-    respond = (url, options) => {
-      if (url.pathname.endsWith('/evidence')) {
-        const images = ['7', '1'].map((id) => ({
-          image_id: `image-${id}`,
-          filename: `frame-${id}.jpg`,
-          url: `/frame-${id}`,
-          thumbnail_url: `/thumb-${id}`,
-        }))
-        return success({
-          images,
-          count: 8,
-          page: 1,
-          page_size: 6,
-          total_pages: 2,
-          state: 'available',
-          suggestion_revision: suggestion.revision,
-          recommended_image_ids: ['image-7'],
-          frequency_image: null,
-        })
-      }
-      if (url.pathname.endsWith('/review')) {
-        record = {
-          ...record,
-          reviewed_at: record.finish_time,
-          reviewed_lines: ['MOCK00001'],
-          model_review_suggestion: null,
-        }
-        return success({ retained_count: 1, deleted_count: 7, cleanup_pending: false })
-      }
-      if (
-        url.pathname.includes('/images/') ||
-        url.pathname.startsWith('/api/v1/thumb-') ||
-        url.pathname.startsWith('/api/v1/frame-')
-      ) {
-        return new Response(new Blob(['image'], { type: 'image/jpeg' }))
-      }
-      return defaultRespond(url, options)
-    }
-    const wrapper = mountPage()
-    await flushPromises()
-    expect(wrapper.get('tbody .history-record-model').text()).toBe('MOCK00001')
-    expect(wrapper.get('tbody .history-record-serial').text()).toBe('--')
-    expect(wrapper.get('tbody .history-model-cell').attributes('title')).toContain('模型预审')
-    expect(wrapper.get('tbody .history-model-cell').attributes('title')).not.toContain('模拟预审')
-    expect(wrapper.get('tbody .history-model-cell').attributes('title')).toContain('BATCH20261016G')
-    expect(wrapper.get('tbody .history-status').text()).toBe('模型已预审')
-    await wrapper.get(`[aria-label="查看周期 ${record.cycle_id}"]`).trigger('click')
-    await flushPromises()
-    const reviewCard = wrapper.get('.history-review-card.is-model-suggested')
-    expect(reviewCard.get('.history-card-title').text()).toBe('模型预审结果')
-    expect(reviewCard.text()).not.toContain('模拟预审')
-    expect(getReviewField(wrapper, '>8位文字')).toBe('MOCK00001')
-    expect(reviewCard.get('[aria-label="原 OCR 对照"]').text()).toContain('BATCH20261016G')
-    expect(
-      wrapper.findAll('.evidence-select-checkbox input').map(({ element }) =>
-        (element as HTMLInputElement).checked,
-      ),
-    ).toEqual([true, false])
-    expect(wrapper.findAll('.evidence-select-checkbox')[0]?.attributes('aria-label')).toContain('frame-7.jpg')
-    expect(
-      requests
-        .find(({ url }) => url.pathname.endsWith('/evidence'))
-        ?.url.searchParams.get('suggestion_revision'),
-    ).toBe(suggestion.revision)
-
-    await getButton(wrapper, '完成复核').trigger('click')
-    await flushPromises()
-    const confirmation = wrapper.get('[aria-label="确认完成复核？"]')
-    expect(confirmation.text()).toContain('删除图片7张')
-    expect(confirmation.text()).not.toContain('模拟预审')
-    expect(
-      requests.some(
-        ({ url }) => url.pathname.endsWith('/images/image-7') && url.search === '?thumbnail=true',
-      ),
-    ).toBe(true)
-    await getButton(confirmation, '取消').trigger('click')
-    expect(requests.some(({ url }) => url.pathname.endsWith('/review'))).toBe(false)
-    await getButton(wrapper, '完成复核').trigger('click')
-    await confirmReview(wrapper)
-    await flushPromises()
-    expect(
-      JSON.parse(
-        String(requests.find(({ url }) => url.pathname.endsWith('/review'))!.options.body),
-      ),
-    ).toEqual({
-      reviewed_items: [{ category: '>8', text: 'MOCK00001' }],
-      selected_image_ids: ['image-7'],
-    })
-  })
-
-  it('收到后台换版时保留已编辑的草稿', async () => {
-    record = { ...record, model_review_suggestion: suggestion }
-    const wrapper = mountPage()
-    await flushPromises()
-    await openRecord(wrapper)
-    await setReviewField(wrapper, '>8位文字', 'HUMAN00001')
-    record = {
-      ...record,
-      model_review_suggestion: {
-        ...suggestion,
-        revision: 'preview-next',
-        items: [{ category: 'long', text: 'MOCK00002' }],
-      },
-    }
-    runtime.value = snapshot
-    await flushPromises()
-    expect(getReviewField(wrapper, '>8位文字')).toBe('HUMAN00001')
-    expect(wrapper.get('tbody .history-record-model').text()).toBe('MOCK00002')
-  })
-
-  it('模型已预审行平时单行展示建议，搜索命中原 OCR 时显示高亮提示且主列不高亮', async () => {
-    record = {
-      ...record,
-      model_review_suggestion: {
-        ...suggestion,
-        items: [
-          { category: 'long', text: 'ACCEPTSEVENTH' },
-          { category: '8', text: '7000007B' },
-        ],
-      },
-    }
-    const wrapper = mountPage()
-    await flushPromises()
-    expect(wrapper.get('tbody .history-record-model').text()).toBe('ACCEPTSEVENTH')
-    expect(wrapper.get('tbody .history-record-serial').text()).toBe('7000007B')
-    expect(wrapper.find('tbody .history-original-hit').exists()).toBe(false)
-
-    await submitTextQuery(wrapper, '2026')
-    expect(wrapper.get('tbody .history-model-cell').find('mark').exists()).toBe(false)
-    expect(wrapper.get('tbody .history-original-hit mark').text()).toBe('2026')
-  })
-
-  it('批量确认只提交预览版本，汇报混选跳过、换版、失败与待清理', async () => {
-    record = { ...record, model_review_suggestion: suggestion }
-    const entries = [record.cycle_id, 'stale', 'missing-image'].map((cycle_id) => ({
-      cycle_id,
-      revision: suggestion.revision,
-    }))
-    const defaultRespond = respond
-    respond = (url, options) => {
-      if (url.pathname === '/api/v1/records') {
-        return recordPage([
-          record,
-          ...entries.slice(1).map(({ cycle_id }) => ({ ...record, cycle_id })),
-          {
-            ...record,
-            cycle_id: 'no-suggestion',
-            model_review_suggestion: null,
-            model_review_error: '无可用皮带图',
-          },
-        ])
-      }
-      if (url.pathname.endsWith('/confirmation-preview'))
-        return success({
-          entries,
-          skipped: [{ cycle_id: 'no-suggestion', reason: '没有成功的预审建议' }],
-          retained_count: 3,
-          delete_count: 9,
-          missing_eight_count: 2,
-          missing_frequency_count: 1,
-        })
-      if (url.pathname === '/api/v1/model-review/confirm')
-        return success({
-          entries: [
-            {
-              cycle_id: record.cycle_id,
-              status: 'succeeded',
-              deleted_count: 2,
-              cleanup_pending: true,
-              cleanup_failed_count: 1,
-            },
-            { cycle_id: 'stale', status: 'skipped', reason: '预审建议已变化' },
-            { cycle_id: 'missing-image', status: 'failed', reason: '推荐图片不可读取' },
-          ],
-        })
-      return defaultRespond(url, options)
-    }
-    const wrapper = mountPage()
-    await flushPromises()
-    const failedTag = wrapper.findAll('tbody .history-status .el-tag').at(-1)!
-    expect(failedTag.text()).toBe('待复核')
-    await wrapper.get('[aria-label="全选当前页待复核记录"] input').setValue(true)
-    await getButton(wrapper, '转为已复核').trigger('click')
-    await flushPromises()
-    const preview = wrapper.get('[aria-label="确认批量转为已复核？"]')
-    expect(preview.text()).toContain('预计永久删除9张')
-    expect(preview.text()).toContain('缺少实际 8 位文字 2 条')
-    expect(preview.text()).toContain('频率将留空 1 条')
-    expect(preview.text()).toContain('没有成功的预审建议')
-    await getButton(preview, '取消').trigger('click')
-    expect(requests.some(({ url }) => url.pathname === '/api/v1/model-review/confirm')).toBe(false)
-    await getButton(wrapper, '转为已复核').trigger('click')
-    await flushPromises()
-    await getButton(wrapper, '确认批量结案').trigger('click')
-    await flushPromises()
-    expect(
-      JSON.parse(
-        String(
-          requests.find(({ url }) => url.pathname === '/api/v1/model-review/confirm')!.options.body,
-        ),
-      ),
-    ).toEqual({ entries })
-    const result = wrapper.get('[aria-label="批量复核结果"]')
-    expect(result.text()).toContain('成功 1 条，跳过 2 条，失败 1 条，实际删除 2 张')
-    expect(result.text()).toContain('已结案，清理待重试 1 条')
-    expect(result.text()).toContain('预审建议已变化')
-    expect(result.text()).toContain('推荐图片不可读取')
   })
 })
 

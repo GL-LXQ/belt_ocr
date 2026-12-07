@@ -283,7 +283,7 @@ class CycleRecordService:
         """分页读取筛选结果并转换文字与复核字段。
 
         Args:
-            review_status: None 表示全部，可选 normal、pending、model_reviewed、reviewed。
+            review_status: None 表示全部，normal、pending、reviewed 表示查询状态。
             machine_id: None 表示全部机器，否则筛选指定机器。
             page: 当前页码，从 1 开始。
             page_size: 每页最多显示的记录数。
@@ -680,12 +680,11 @@ class CycleRecordService:
     def complete_review(
         self,
         cycle_id: str,
-        edited_text: str | None = None,
-        selected_image_ids: list[str] | None = None,
+        edited_text: str | None,
+        selected_image_ids: list[str],
         *,
         reviewed_items: list[dict[str, str]] | None = None,
         frequency_text: str | None = None,
-        expected_model_review_revision: str | None = None,
     ) -> dict[str, int | bool]:
         """确认文字并保存留存图片，提交成功后清理未选图片。
 
@@ -695,7 +694,6 @@ class CycleRecordService:
             selected_image_ids: 前端选择保留的证据图片编号。
             reviewed_items: 新版逐条提交的类别和文字；None 表示使用旧版纯文本。
             frequency_text: 人工频率原文，空字符串表示清空，省略时保持原值。
-            expected_model_review_revision: 批量确认的建议版本，使用对应的建议文字和留图。
 
         Returns:
             dict  # 包含留存数量、删除数量和清理失败状态
@@ -716,19 +714,8 @@ class CycleRecordService:
         # 未提交人工文字时保持复核文字为空。
         reviewed_lines = None
 
-        from src.service.evidence_service import EvidenceService
-
-        # 批量确认读取与预览一致的建议，仓储在结案时再次原子匹配版本。
-        if expected_model_review_revision is not None:
-            suggestion = record["model_review_suggestion"]
-            if suggestion is None or suggestion["revision"] != expected_model_review_revision:
-                raise ConflictError("模型建议已变化，请重新预览。", data=True)
-            reviewed_lines = json.dumps(suggestion["items"], ensure_ascii=False)
-            selected_image_ids = [
-                EvidenceService.build_image_id(cycle_id, filename) for filename in suggestion["retained_filenames"]
-            ]
-        elif reviewed_items is not None:
-            # 新版按输入类别校验并保存分类结果。
+        # 新版按输入类别校验并保存分类结果。
+        if reviewed_items is not None:
             normalized_items = prepare_reviewed_items(reviewed_items)
             reviewed_lines = json.dumps(normalized_items, ensure_ascii=False)
         elif edited_text is not None:
@@ -745,10 +732,12 @@ class CycleRecordService:
             # 旧版纯文本直接保存，不推断类别。
             reviewed_lines = json.dumps(normalized_lines, ensure_ascii=False)
 
+        from src.service.evidence_service import EvidenceService
+
         # 验证人工选择的证据图片。
         evidence_service = EvidenceService(self)
         try:
-            retained_names = evidence_service.validate_selected_images(cycle_id, selected_image_ids or [])
+            retained_names = evidence_service.validate_selected_images(cycle_id, selected_image_ids)
         except (NotFoundError, ValidationError):
             # 证据缺失或选择无效时检查是否已有另一个请求完成复核。
             current_record = self.get_record(cycle_id)["record"]
@@ -769,18 +758,14 @@ class CycleRecordService:
                         reviewed_lines,
                         retained_json,
                         frequency,
-                        expected_model_review_revision=expected_model_review_revision,
                     )
             else:
                 updated = database.complete_cycle_review(
                     cycle_id, reviewed_at, reviewed_lines, retained_json, frequency,
-                    expected_model_review_revision=expected_model_review_revision,
                 )
 
             # 只有本次提交成功才清理未选择的图片。
             if not updated:
-                if expected_model_review_revision is not None:
-                    raise ConflictError("记录已结案或模型建议已变化，请重新预览。", data=True)
                 raise ConflictError("该记录已完成复核。", data=True)
             cleanup_result = evidence_service.cleanup_unretained_images(cycle_id)
         return {
@@ -1006,10 +991,6 @@ class CycleRecordService:
             ):
                 raise json.JSONDecodeError("留存证据清单必须是字符串数组", "", 0)
             record["retained_evidence_filenames"] = retained_names
-
-        # 模型建议与原始 OCR 和人工结果独立返回。
-        if record.get("model_review_suggestion") is not None:
-            record["model_review_suggestion"] = json.loads(record["model_review_suggestion"])
 
         # 将复核标志转换为布尔值。
         record["needs_review"] = bool(record["needs_review"])

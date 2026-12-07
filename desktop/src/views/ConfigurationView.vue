@@ -38,7 +38,7 @@ interface ConfigField {
   maximum?: number
   enabledBy?: string
   span?: number
-  type: 'number' | 'text' | 'time' | 'switch' | 'radio' | 'region'
+  type: 'number' | 'text' | 'switch' | 'radio' | 'region'
   options?: { value: string; label: string }[]
 }
 
@@ -255,18 +255,7 @@ const frequencySection: ConfigSectionDefinition = {
   ],
 }
 
-const modelReviewSection: ConfigSectionDefinition = {
-  id: 'section-model-review',
-  name: '大模型复核',
-  icon: DocumentChecked,
-  fields: [
-    { key: 'model_review.auto_enabled', label: '启用大模型自动复核', type: 'switch', span: 2 },
-    { key: 'model_review.start_time', label: '开始时间', type: 'time' },
-    { key: 'model_review.end_time', label: '结束时间', type: 'time' },
-  ],
-}
-
-const standardSections = [cameraSection, recognitionSection, modelReviewSection]
+const standardSections = [cameraSection, recognitionSection]
 
 // 提取分区定义中的所有配置键，供目录修改指示与草稿白名单复用。
 function collectSectionKeys(section: ConfigSectionDefinition): string[] {
@@ -290,12 +279,6 @@ const navGroups: NavGroupDefinition[] = [
         label: recognitionSection.name,
         icon: Timer,
         keys: collectSectionKeys(recognitionSection),
-      },
-      {
-        id: modelReviewSection.id,
-        label: modelReviewSection.name,
-        icon: modelReviewSection.icon,
-        keys: collectSectionKeys(modelReviewSection),
       },
       {
         id: 'section-io',
@@ -332,7 +315,6 @@ const editable = new Set([
   logLevelField.key,
   ...collectSectionKeys(cameraSection),
   ...collectSectionKeys(recognitionSection),
-  ...collectSectionKeys(modelReviewSection),
   ...ioFields.map((field) => field.key),
   ...collectSectionKeys(frequencySection),
   // 隐藏的相机字段继续随草稿原样保留。
@@ -488,7 +470,6 @@ function isSubsectionInactive(subsection: ConfigSubsection): boolean {
 function isFieldDisabled(field: ConfigField): boolean {
   if (saving.value) return true
   if (field.key === 'evidence_image_format' && locked.value) return true
-  if (field.key.startsWith('model_review.') && locked.value) return true
   if (field.enabledBy && draft.value[field.enabledBy] === false && !isInvalidField(field.key)) {
     return true
   }
@@ -663,7 +644,6 @@ async function submit() {
     }
 
     // 保存时提交草稿和读取到的版本，由后端完成完整校验。
-    const autoReviewChanged = isSectionDirty(collectSectionKeys(modelReviewSection))
     const result = await api<{
       settings: Configuration
       revision?: string
@@ -686,11 +666,7 @@ async function submit() {
 
     // 顶部重启提醒优先，其余保存结果显示在操作栏反馈区。
     restartRequired.value = result.restart_required
-    if (autoReviewChanged) {
-      message.value = result.restart_required
-        ? '大模型自动复核设置已生效。'
-        : '配置已保存。大模型自动复核设置已生效，监测设置在下次启动监测时生效。'
-    } else if (!result.restart_required) {
+    if (!result.restart_required) {
       message.value = '配置已保存，下次启动监测时生效。'
     }
   } catch (failure) {
@@ -908,7 +884,7 @@ onActivated(() => {
         </aside>
 
         <div class="configuration-sections">
-          <!-- 相机采集、识别与周期、大模型复核。 -->
+          <!-- 1. 相机采集 & 2. 识别与周期 -->
           <section
             v-for="section in standardSections"
             :id="section.id"
@@ -952,16 +928,6 @@ onActivated(() => {
                       {{ option.label }}
                     </ElRadio>
                   </ElRadioGroup>
-
-                  <ElSwitch
-                    v-else-if="field.type === 'switch'"
-                    :id="field.key"
-                    :model-value="draft[field.key] === true"
-                    :aria-label="field.label"
-                    :aria-invalid="fieldError === field.key"
-                    :disabled="isFieldDisabled(field)"
-                    @update:model-value="updateSwitch(field.key, $event)"
-                  />
 
                   <ElInput
                     v-else

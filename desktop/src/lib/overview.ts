@@ -31,7 +31,6 @@ export interface OverviewRecord {
   reviewed_items?: ReviewItem[] | null
   needs_review?: boolean
   reviewed_at?: string | null
-  model_reviewed?: boolean
 }
 
 export interface OverviewCounts {
@@ -254,13 +253,13 @@ export function buildOverviewSlots(summary: OverviewSummary | null, snapshot: Sn
       }
     }
 
-    // 3. 判定单机最新周期是否处于待复核状态（与历史页待复核口径一致，不含模型已预审）。
+    // 3. 判定单机最新周期是否仍待人工复核。
     const needsReview = Boolean(
       machineId !== null &&
       (matchedLatest
-        ? matchedLatest.needs_review && !matchedLatest.reviewed_at && !matchedLatest.model_reviewed
+        ? matchedLatest.needs_review && !matchedLatest.reviewed_at
         : !cycle && latest
-          ? latest.needs_review && !latest.reviewed_at && !latest.model_reviewed
+          ? latest.needs_review && !latest.reviewed_at
           : cycle && frequencyStatus === 'missing'),
     )
 
