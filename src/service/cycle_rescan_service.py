@@ -133,7 +133,7 @@ class CycleRescanService:
                     raise OcrAbortedError("重扫已停止。")
                 return self.evidence.read_listed_image(files[index], directory)
 
-            lines = await process.run_operation(
+            result = await process.run_operation(
                 process.rescan_cycle, str(record["machine_id"]), cycle_id, len(files), read_frame, timeout_seconds,
             )
         except (NotFoundError, ForbiddenError, ConflictError, OSError, RescanEvidenceError, RescanImageError) as error:
@@ -148,13 +148,14 @@ class CycleRescanService:
 
         if stop_requested.is_set():
             return None
-        if not lines:
+        if result is None:
             return "unchanged"
-        items = [{"category": "long" if len(text) > 8 else str(len(text)), "text": text} for text in lines]
-        updated = await run_blocking_operation(
-            self.records.save_rescan_result, cycle_id, month_path, items, stop_requested,
+        items = [{"category": "long" if len(text) > 8 else str(len(text)), "text": text} for text in result.texts]
+        retained_names = [files[index].path.name for index in result.frame_indices]
+        outcome = await run_blocking_operation(
+            self.records.save_rescan_result, cycle_id, month_path, items, retained_names, stop_requested,
         )
-        if updated:
+        if outcome != "not_updated":
             return "updated"
         return None if stop_requested.is_set() else "skipped"
 

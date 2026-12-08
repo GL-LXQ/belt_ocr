@@ -11,6 +11,7 @@ import pytest
 
 from src.exceptions import OcrAbortedError, OcrProcessError
 from src.ocr_pipeline.ocr_subprocess import RescanImageError
+from src.ocr_pipeline.types import RescanResult
 from src.service import cycle_rescan_service
 from src.service.cycle_record_service import CycleRecordService
 from src.service.cycle_rescan_service import CycleRescanService, RescanCleanupError
@@ -84,17 +85,25 @@ async def test_one_child_reused_across_writes_and_unavailable_evidence(rescan, s
     month = configuration / "2026-12.sqlite3"
     candidate_ids = ("saved", "broken", "tie", "manual")
     rows = {cycle_id: create_candidate(configuration, cycle_id) for cycle_id in candidate_ids}
+    saved_directory = Path(rows["saved"]["evidence_directory"])
+    capture_id = "0123456789ab4def8123456789abcdef"
+    (saved_directory / "3.jpg").rename(saved_directory / f"{capture_id}-3.jpg")
+    (saved_directory / f"{capture_id}-12.bmp").write_bytes(b"last")
+    (saved_directory / f"{capture_id}-5.jpg").write_bytes(b"middle")
     rows["manual"]["reviewed_at"] = "2026-12-07T10:00:00+00:00"
     records.list_rescan_candidates.return_value = [(month, cycle_id) for cycle_id in candidate_ids]
     records.get_record.side_effect = lambda cycle_id, *, month_path: {"record": rows[cycle_id]}
-    records.save_rescan_result.return_value = True
+    records.save_rescan_result.return_value = "reviewed"
 
     def infer(machine_id, cycle_id, frame_count, read_frame, timeout_seconds):
         assert machine_id == "1" and timeout_seconds == 2.5
+        if cycle_id == "saved":
+            assert [read_frame(index) for index in range(frame_count)] == [b"belt", b"middle", b"last"]
+            return RescanResult(("RESCANNED01", "1234567A", "001"), (2, 0))
         assert frame_count == 1 and read_frame(0) == b"belt"
         if cycle_id == "broken":
             raise RescanImageError("原图无法解码")
-        return ("RESCANNED01", "1234567A", "001") if cycle_id == "saved" else ()
+        return None
 
     process.rescan_cycle.side_effect = infer
     stopped = Event()
@@ -112,7 +121,7 @@ async def test_one_child_reused_across_writes_and_unavailable_evidence(rescan, s
             {"category": "long", "text": "RESCANNED01"},
             {"category": "8", "text": "1234567A"},
             {"category": "3", "text": "001"},
-        ], stopped,
+        ], [f"{capture_id}-12.bmp", f"{capture_id}-3.jpg"], stopped,
     )
 
 

@@ -17,7 +17,7 @@ from src.ocr_pipeline import ocr_engine, rescan
 from src.ocr_pipeline.ocr_subprocess import OcrProcess, RescanImageError
 from src.ocr_pipeline.ocr_worker import run_ocr_worker
 from src.ocr_pipeline.rescan import select_rescan_text
-from src.ocr_pipeline.types import OCRLine
+from src.ocr_pipeline.types import OCRLine, RescanResult
 from test_two_stage_detection import create_polygon
 
 
@@ -103,7 +103,7 @@ def run_edge_rescan_worker(connection, configuration_path, *, reverse_polygons, 
         assert forward.kwargs["input"][0][0, 0, 0] == 1
         assert reverse.kwargs["input"][0][0, 0, 0] == 255
         assert not directions[0]
-        assert [frame["frame_id"] for frame in directions[1]] == ([0] if keep_reverse else [])
+        assert [frame["frame_id"] for frame in directions[1]] == (["0"] if keep_reverse else [])
         return select_rescan_text(directions, minimum_confidence)
 
     with patch.dict("sys.modules", {"paddleocr": paddle_models}), patch.object(
@@ -116,13 +116,17 @@ def check_streamed_frames(directions, minimum_confidence, *, frame_count):
     forward, reverse = directions
     assert not forward
     if reverse:
-        assert [frame["frame_id"] for frame in reverse] == list(range(frame_count))
+        assert [frame["frame_id"] for frame in reverse] == [str(index) for index in range(frame_count)]
     return select_rescan_text(directions, minimum_confidence)
 
 
 def delay_final_selection(directions, minimum_confidence):
     sleep(0.8)
     return select_rescan_text(directions, minimum_confidence)
+
+
+def return_invalid_source_indices(directions, minimum_confidence, *, frame_indices):
+    return RescanResult((LONG_CODE, "1234567A"), frame_indices)
 
 
 @pytest.fixture
@@ -147,7 +151,7 @@ def encode_frame(marker: int, *, height: int = 30, width: int = 40) -> bytes:
 def make_recognized_frames(frames):
     return [
         {
-            "frame_id": index,
+            "frame_id": str(index),
             "blocks": [{"lines": [
                 {"text": text, "bbox": [column * 45, 0, column * 45 + 40, 20], "confidence": confidence}
                 for column, (text, confidence) in enumerate(lines)
@@ -163,35 +167,35 @@ def make_recognized_frames(frames):
         (
             [[(LONG_CODE, .99), ("1234567A", .99), ("100", .99)]],
             [[(LONG_CODE, .99), ("1234567A", .99), ("001", .99)]],
-            (),
+            None,
         ),
         (
             [[("1234567A", .99), ("100", .99), ("15", .99)] for _ in range(3)],
             [[(LONG_CODE, .95), ("1234567A", .95)]],
-            (LONG_CODE, "1234567A"),
+            RescanResult((LONG_CODE, "1234567A"), (0,)),
         ),
         (
             [[(LONG_CODE, .99), ("100", .99), ("15", .99)] for _ in range(3)],
             [[(LONG_CODE, .95), ("1234567A", .95)]],
-            (LONG_CODE, "1234567A"),
+            RescanResult((LONG_CODE, "1234567A"), (0,)),
         ),
         (
             [[(LONG_CODE, .99), ("1234567A", .99)] for _ in range(3)],
             [[(LONG_CODE, .95), ("1234567A", .95), ("001", .95)]],
-            (LONG_CODE, "1234567A", "001"),
+            RescanResult((LONG_CODE, "1234567A", "001"), (0,)),
         ),
         (
             [[(LONG_CODE, .99), ("1234567A", .99), ("100", .99)]],
             [[(LONG_CODE, .95), ("1234567A", .95), ("001", .95)] for _ in range(2)],
-            (LONG_CODE, "1234567A", "001"),
+            RescanResult((LONG_CODE, "1234567A", "001"), (0,)),
         ),
         (
             [[(LONG_CODE, .99), ("1234567A", .99), ("100", .99)]],
             [[(LONG_CODE, .95), ("1234567A", .95), ("001", .95)]],
-            (LONG_CODE, "1234567A", "100"),
+            RescanResult((LONG_CODE, "1234567A", "100"), (0,)),
         ),
-        ([[("1234567A", .99)]], [], ()),
-        ([[("100", .99)]], [[("001", .98)]], ()),
+        ([[("1234567A", .99)]], [], None),
+        ([[("100", .99)]], [[("001", .98)]], None),
     ],
     ids=["tie", "missing-long", "missing-serial", "categories", "votes", "confidence", "serial-only", "no-serial"],
 )
@@ -199,6 +203,16 @@ def test_scores_whole_direction_with_real_final_selection(first, second, expecte
     directions = make_recognized_frames(first), make_recognized_frames(second)
     assert select_rescan_text(directions, 0.9) == expected
     assert select_rescan_text(directions[::-1], 0.9) == expected
+
+
+def test_rescan_selects_highest_confidence_source_frame_for_each_formal_line():
+    winning = make_recognized_frames([
+        [(LONG_CODE, .94), ("1234567A", .99), ("001", .98)],
+        [(LONG_CODE, .95), ("1234567A", .96), ("001", .97)],
+        [(LONG_CODE, .99), ("1234567A", .95), ("001", .96)],
+    ])
+    losing = make_recognized_frames([[("1234567A", .99), ("002", .99)]])
+    assert select_rescan_text((losing, winning), .9) == RescanResult((LONG_CODE, "1234567A", "001"), (2, 0))
 
 
 @pytest.mark.asyncio
@@ -220,11 +234,11 @@ async def test_rescan_recovers_rotated_only_frames_and_reuses_single_process(wor
     try:
         result = await worker.run_operation(worker.rescan_cycle, "machine", "cycle-1", frame_count, read_frame, 4.0)
         assert requested == list(range(frame_count))
-        assert result == (LONG_CODE, "1234567A", "001")
+        assert result == RescanResult((LONG_CODE, "1234567A", "001"), (0,))
         result = await worker.run_operation(
             worker.rescan_cycle, "machine", "cycle-zero", 1, lambda _: encode_frame(0), 3.0,
         )
-        assert result == ()
+        assert result is None
         assert worker.process_id == process_id
     finally:
         await worker.close_async()
@@ -247,11 +261,26 @@ async def test_rescan_excludes_noise_boxes_before_second_detection(worker_config
     try:
         # 小框仍会被一检看到，但只有旋转后的文字帧能进入二检。
         result = await worker.run_operation(worker.rescan_cycle, "machine", "noise", frame_count, read_frame, 4.0)
-        assert result == (LONG_CODE, "1234567A", "001")
+        assert result == RescanResult((LONG_CODE, "1234567A", "001"), (text_index,))
         assert requested == list(range(frame_count))
         assert await worker.run_operation(
             worker.rescan_cycle, "machine", "cycle-serial-only", 1, lambda _: encode_frame(2), 3.0,
-        ) == ()
+        ) is None
+    finally:
+        await worker.close_async()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frame_indices", [(), (-1,), (1,)], ids=["empty", "negative", "past-end"])
+async def test_rescan_rejects_invalid_source_indices_from_worker(worker_config, frame_indices):
+    launch_worker = partial(
+        run_test_rescan_worker, final_selection=partial(return_invalid_source_indices, frame_indices=frame_indices),
+    )
+    worker = OcrProcess(worker_config, worker=launch_worker)
+    try:
+        await worker.run_operation(worker.initialize)
+        with pytest.raises(OcrProcessError, match="来源帧索引无效"):
+            await worker.run_operation(worker.rescan_cycle, "machine", "cycle", 1, lambda _: encode_frame(1), 2.0)
     finally:
         await worker.close_async()
 
@@ -260,8 +289,8 @@ async def test_rescan_excludes_noise_boxes_before_second_detection(worker_config
 @pytest.mark.parametrize(
     "reverse_polygons, expected",
     [
-        ([create_polygon(70, 150), create_polygon(1274, 1278, 5, 10)], (LONG_CODE, "1234567A")),
-        ([create_polygon(1160, 1250)], ()),
+        ([create_polygon(70, 150), create_polygon(1274, 1278, 5, 10)], RescanResult((LONG_CODE, "1234567A"), (0,))),
+        ([create_polygon(1160, 1250)], None),
     ],
     ids=["reverse-kept", "both-directions-excluded"],
 )
@@ -303,9 +332,9 @@ async def test_bad_cycle_keeps_worker_ready(worker_config, failure):
         result = await worker.run_operation(
             worker.rescan_cycle, "machine", "empty-cycle", 1, lambda _: encode_frame(0), 2.0,
         )
-        assert result == ()
+        assert result is None
         result = await worker.run_operation(worker.rescan_cycle, "machine", "next-cycle", 1, lambda _: image_bytes, 2.0)
-        assert result == (LONG_CODE, "1234567A", "001")
+        assert result == RescanResult((LONG_CODE, "1234567A", "001"), (0,))
         assert worker.process_id == process_id
     finally:
         await worker.close_async()
@@ -362,7 +391,7 @@ async def test_multiple_batches_renew_deadline_after_each_completed_batch(worker
         result = await worker.run_operation(worker.rescan_cycle, "machine", "cycle", frame_count, read_frame, timeout)
         assert monotonic() - started > timeout
         assert requested == list(range(frame_count))
-        assert result == (LONG_CODE, "1234567A", "001")
+        assert result == RescanResult((LONG_CODE, "1234567A", "001"), (0,))
     finally:
         await worker.close_async()
 

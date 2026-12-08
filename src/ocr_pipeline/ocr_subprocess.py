@@ -11,10 +11,14 @@ from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .ocr_worker import run_ocr_worker
 from src.exceptions import ConflictError, ForbiddenError, NotFoundError, OcrAbortedError, OcrProcessError
 from src.logging_config import format_exception_traceback
+
+if TYPE_CHECKING:
+    from .types import RescanResult
 
 
 logger = logging.getLogger(__name__)
@@ -524,7 +528,7 @@ class OcrProcess:
         frame_count: int,
         read_frame: Callable[[int], bytes],
         timeout_seconds: float,
-    ) -> tuple[str, ...]:
+    ) -> "RescanResult | None":
         """共用一个 IPC 请求，按批限时执行双方向重扫。
 
         Args:
@@ -535,8 +539,10 @@ class OcrProcess:
             timeout_seconds: 每批读图、双向处理及末批终选的执行期限。
 
         Returns:
-            胜出方向的正式文字。同分或结果不完整时返回空元组。
+            胜出方向的正式文字和来源帧索引。同分或结果不完整时返回 None。
         """
+        from .types import RescanResult
+
         with self.request(machine_id, cycle_id, timeout_seconds):
             with self._lock:
                 if not self._ready:
@@ -558,7 +564,14 @@ class OcrProcess:
                             self._check_deadline()
                             self._deadline = time.monotonic() + timeout_seconds
                             self._wake.set()
-                texts = self._read_rescan_reply(request_id, "rescan_complete")
+                selection = self._read_rescan_reply(request_id, "rescan_complete")
+                # 来源帧将用于留图，拒绝空清单或超出本轮原图的索引。
+                if selection is not None and (
+                    not isinstance(selection, RescanResult)
+                    or not selection.frame_indices
+                    or any(type(index) is not int or not 0 <= index < frame_count for index in selection.frame_indices)
+                ):
+                    raise OcrProcessError("OCR 重扫返回的来源帧索引无效")
             except RescanImageError:
                 self._finish_rescan_request()
                 raise
@@ -570,7 +583,7 @@ class OcrProcess:
                 raise
             else:
                 self._finish_rescan_request()
-                return texts
+                return selection
             finally:
                 self._communication_finished.set()
                 self._wake.set()

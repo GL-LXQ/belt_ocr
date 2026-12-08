@@ -4,7 +4,7 @@ import json
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -113,9 +113,13 @@ def test_rescan_reuses_reviewed_text_index_and_preserves_original_cycle(edit_api
     items = [make_item("long", "RESCANNED01"), make_item("8", "9876543B")]
     assert service.list_rescan_candidates() == [(month_path, cycle.cycle_id)]
     assert service.list_rescan_candidates(lookback=timedelta(hours=48)) == [(month_path, cycle.cycle_id)]
-    assert service.save_rescan_result(cycle.cycle_id, month_path, items, threading.Event())
-    assert not service.save_rescan_result(
-        cycle.cycle_id, month_path, [make_item("long", "RESCANNED02"), make_item("8", "2222222B")], threading.Event(),
+    expected_outcome = "reviewed" if status == "reviewed" else "pending_review"
+    assert service.save_rescan_result(cycle.cycle_id, month_path, items, ["keep.jpg"], threading.Event()) == (
+        expected_outcome
+    )
+    other_items = [make_item("long", "RESCANNED02"), make_item("8", "2222222B")]
+    assert service.save_rescan_result(cycle.cycle_id, month_path, other_items, ["keep.jpg"], threading.Event()) == (
+        "not_updated"
     )
 
     # 采集原值仍参与幂等校验，只用重扫文字更新 FTS5 和状态。
@@ -127,9 +131,16 @@ def test_rescan_reuses_reviewed_text_index_and_preserves_original_cycle(edit_api
     assert record["review_baseline"] != before["review_baseline"]
     assert (record["reviewed_at"] is not None) == (status == "reviewed")
     assert record["needs_review"] is True
-    assert record["retained_evidence_filenames"] is None
+    assert record["retained_evidence_filenames"] == (["keep.jpg"] if status == "reviewed" else None)
     assert not record["evidence_cleanup_pending"]
-    assert client.get(path + "/evidence").json()["data"]["count"] == 2
+    assert record["evidence_cleanup_failed_count"] == 0
+    evidence = client.get(path + "/evidence").json()["data"]
+    expected_names = {"keep.jpg"} if status == "reviewed" else {"keep.jpg", "extra.jpg"}
+    assert {image["filename"] for image in evidence["images"]} == expected_names
+    assert evidence["frequency_image"]["filename"] == "frequency.jpg"
+    assert (cycle.evidence_directory / "keep.jpg").read_bytes() == b"keep.jpg"
+    assert (cycle.evidence_directory / FREQUENCY_IMAGE_PATH).read_bytes() == FREQUENCY_IMAGE_PATH.encode()
+    assert (cycle.evidence_directory / "extra.jpg").is_file() == (status == "pending")
     formal_match = client.get("records", params={"text_query": "CANNED", "review_status": status})
     backup_match = client.get("records", params={"text_query": "BACKUP", "include_backup_text": True})
     assert formal_match.json()["data"]["total"] == 1
@@ -149,7 +160,7 @@ def test_rescan_reuses_reviewed_text_index_and_preserves_original_cycle(edit_api
     cleanup = client.post(path + "/review/cleanup")
     assert cleanup.status_code == 200
     assert cleanup.json()["data"]["deleted_count"] == 0
-    assert (cycle.evidence_directory / "extra.jpg").is_file()
+    assert (cycle.evidence_directory / "extra.jpg").is_file() == (status == "pending")
     if status == "pending":
         payload["review_baseline"] = record["review_baseline"]
         assert client.post(path + "/review", json=payload).status_code == 200
@@ -185,7 +196,9 @@ def test_rescan_candidates_filter_time_and_pending_ocr_reason(edit_api):
     repo = database.cycle_record_repo
     rescan_path = repo.find_record_month("already-rescanned")
     items = [make_item("long", "RESCANNED01"), make_item("8", "1234567A")]
-    assert service.save_rescan_result("already-rescanned", rescan_path, items, threading.Event())
+    assert service.save_rescan_result("already-rescanned", rescan_path, items, ["keep.jpg"], threading.Event()) == (
+        "pending_review"
+    )
     assert repo.complete_review("already-reviewed", now.isoformat(), None, '["keep.jpg"]')
     candidates = service.list_rescan_candidates()
     assert [cycle_id for _, cycle_id in candidates] == [
@@ -256,22 +269,108 @@ def test_rescan_does_not_write_cancelled_or_manually_closed_cycle(edit_api):
 
     def save_after_lock():
         writing_started.set()
-        return service.save_rescan_result(cycle.cycle_id, month_path, items, stop_requested)
+        return service.save_rescan_result(cycle.cycle_id, month_path, items, ["keep.jpg"], stop_requested)
 
     with ThreadPoolExecutor() as executor:
         with DATABASE_WRITE_LOCK:
             completion = executor.submit(save_after_lock)
             assert writing_started.wait(3)
             stop_requested.set()
-        assert not completion.result(timeout=3)
-    assert repo.get_record(cycle.cycle_id)["reviewed_lines"] is None
+        assert completion.result(timeout=3) == "not_updated"
+    record = repo.get_record(cycle.cycle_id)
+    assert record["reviewed_lines"] is None
+    assert record["retained_evidence_filenames"] is None
+    assert not record["evidence_cleanup_pending"]
+    assert (cycle.evidence_directory / "extra.jpg").is_file()
     stop_requested.clear()
 
     # 人工结案先完成时，重扫的条件更新保持人工结果和证据状态。
     manual = '[{"category":"8","text":"5555555C"}]'
     assert repo.complete_review(cycle.cycle_id, cycle.finish_time, manual, '["keep.jpg"]')
-    assert not service.save_rescan_result(cycle.cycle_id, month_path, items, stop_requested)
-    assert repo.get_record(cycle.cycle_id)["reviewed_lines"] == manual
+    assert service.save_rescan_result(cycle.cycle_id, month_path, items, ["extra.jpg"], stop_requested) == "not_updated"
+    record = repo.get_record(cycle.cycle_id)
+    assert record["reviewed_lines"] == manual
+    assert json.loads(record["retained_evidence_filenames"]) == ["keep.jpg"]
+    assert (cycle.evidence_directory / "keep.jpg").is_file()
+    assert (cycle.evidence_directory / "extra.jpg").is_file()
+
+
+def test_rescan_rolls_back_if_stopped_during_update(edit_api, monkeypatch):
+    _, database = edit_api
+    repo = database.cycle_record_repo
+    service = CycleRecordService(repo)
+    cycle = insert_cycle(database, "cycle-rescan", pending=True, review_reason="缺少 8位")
+    month_path = repo.find_record_month(cycle.cycle_id)
+    stop_requested = threading.Event()
+    open_month = repo.open_month_database
+
+    def stop_during_update(statement):
+        if "UPDATE cycle_records" in statement:
+            stop_requested.set()
+
+    @contextmanager
+    def open_month_with_trace(path, *, read_only=False):
+        with open_month(path, read_only=read_only) as connection:
+            if not read_only:
+                connection.set_trace_callback(stop_during_update)
+            yield connection
+
+    monkeypatch.setattr(repo, "open_month_database", open_month_with_trace)
+    items = [make_item("long", "RESCANNED01"), make_item("8", "9876543B")]
+    assert service.save_rescan_result(cycle.cycle_id, month_path, items, ["keep.jpg"], stop_requested) == "not_updated"
+
+    assert stop_requested.is_set()
+    record = repo.get_record(cycle.cycle_id, month_path=month_path)
+    assert record["reviewed_lines"] is None
+    assert record["reviewed_at"] is None
+    assert record["retained_evidence_filenames"] is None
+    assert not record["evidence_cleanup_pending"]
+    assert (cycle.evidence_directory / "extra.jpg").is_file()
+
+
+def test_rescan_cleanup_holds_cycle_lock_through_pending_status(edit_api, monkeypatch):
+    client, database = edit_api
+    service = client.app.state.cycle_record_service
+    cycle = insert_cycle(database, "cycle-rescan", pending=True, review_reason="缺少 8位")
+    month_path = service.cycle_record_repo.find_record_month(cycle.cycle_id)
+    original_cleanup = EvidenceService.cleanup_unretained_images
+
+    def check_cleanup(evidence_service, cycle_id, **options):
+        assert options["month_path"] == month_path
+        assert service._get_cleanup_lock(cycle_id).locked()
+        assert not DATABASE_WRITE_LOCK.locked()
+        record = service.get_record(cycle_id, month_path=month_path)["record"]
+        assert record["reviewed_at"] and record["retained_evidence_filenames"] == ["keep.jpg"]
+        assert record["evidence_cleanup_pending"] and record["evidence_cleanup_failed_count"] == 0
+        service.cleanup_pending_evidence(threading.Event())
+        assert (cycle.evidence_directory / "extra.jpg").is_file()
+        return original_cleanup(evidence_service, cycle_id, **options)
+
+    monkeypatch.setattr(EvidenceService, "cleanup_unretained_images", check_cleanup)
+    items = [make_item("long", "RESCANNED01"), make_item("8", "9876543B")]
+    outcome = service.save_rescan_result(cycle.cycle_id, month_path, items, ["keep.jpg"], threading.Event())
+
+    assert outcome == "reviewed"
+    assert not (cycle.evidence_directory / "extra.jpg").exists()
+    assert not service.get_record(cycle.cycle_id)["record"]["evidence_cleanup_pending"]
+
+
+def test_old_rescan_without_retention_list_keeps_all_evidence(edit_api):
+    client, database = edit_api
+    service = client.app.state.cycle_record_service
+    cycle = insert_cycle(database, "cycle-rescan", pending=True, review_reason="缺少 8位")
+    month_path = service.cycle_record_repo.find_record_month(cycle.cycle_id)
+    with closing(sqlite3.connect(month_path)) as connection, connection:
+        connection.execute(
+            "UPDATE cycle_records SET reviewed_at = ?, reviewed_lines = ? WHERE cycle_id = ?",
+            (cycle.finish_time, '["RESCANNED01", "9876543B"]', cycle.cycle_id),
+        )
+
+    service.cleanup_pending_evidence(threading.Event())
+    assert client.post(f"records/{cycle.cycle_id}/review/cleanup").json()["data"]["deleted_count"] == 0
+    images = client.get(f"records/{cycle.cycle_id}/evidence").json()["data"]["images"]
+    assert {image["filename"] for image in images} == {"keep.jpg", "extra.jpg"}
+    assert (cycle.evidence_directory / "extra.jpg").is_file()
 
 
 def test_manual_review_compares_baseline_inside_write_transaction(edit_api, monkeypatch):
@@ -287,7 +386,9 @@ def test_manual_review_compares_baseline_inside_write_transaction(edit_api, monk
     def rescan_after_read(evidence_service, cycle_id, image_ids):
         filenames = validate_images(evidence_service, cycle_id, image_ids)
         items = [make_item("long", "RESCANNED01"), make_item("8", "9876543B")]
-        assert service.save_rescan_result(cycle_id, month_path, items, threading.Event())
+        assert service.save_rescan_result(cycle_id, month_path, items, ["keep.jpg"], threading.Event()) == (
+            "pending_review"
+        )
         return filenames
 
     monkeypatch.setattr(EvidenceService, "validate_selected_images", rescan_after_read)

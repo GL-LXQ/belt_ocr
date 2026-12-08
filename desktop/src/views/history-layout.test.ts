@@ -1023,6 +1023,40 @@ describe('历史页布局还原', () => {
     expect(wrapper.find('.history-review-editor').exists()).toBe(false)
   })
 
+  it.each([
+    [0, '复核结果已保存，未留存图片等待清理。'],
+    [2, '复核结果已保存，但有 2 张未留存图片清理失败，请重新清理。'],
+  ])('清理失败数为 %i 时显示对应提示，并展示重试后的失败数', async (failedCount, message) => {
+    record = {
+      ...record,
+      reviewed_at: record.finish_time,
+      evidence_cleanup_pending: true,
+      evidence_cleanup_failed_count: failedCount,
+    }
+    const defaultRespond = respond
+    respond = (url, options) => {
+      if (url.pathname === `${recordPath}/review/cleanup`) {
+        record = { ...record, evidence_cleanup_failed_count: 1 }
+        return success({ cleanup_pending: true, failed_count: 1, deleted_count: 0 })
+      }
+      return defaultRespond(url, options)
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+
+    const warning = wrapper.get('.history-cleanup-warning')
+    expect(warning.get('.el-alert__title').text()).toBe(message)
+    await getButton(warning, '重新清理').trigger('click')
+    await flushPromises()
+    expect(
+      requests.find(({ url }) => url.pathname === `${recordPath}/review/cleanup`)?.options.method,
+    ).toBe('POST')
+    expect(wrapper.get('.history-cleanup-warning .el-alert__title').text()).toBe(
+      '复核结果已保存，但有 1 张未留存图片清理失败，请重新清理。',
+    )
+  })
+
   it('限定日期的文字查询落空后可用原文字重查全部月份', async () => {
     const defaultRespond = respond
     respond = (url, options) =>

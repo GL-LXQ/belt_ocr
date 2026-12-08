@@ -17,7 +17,7 @@ from weakref import WeakValueDictionary
 from src.config_util import AppConfig, read_configuration_settings
 from src.database import Database
 from src.exceptions import ConflictError, MonthSchemaError, NotFoundError, ValidationError
-from src.repo.cycle_record_repo import CycleRecordRepo, FrequencyRevision
+from src.repo.cycle_record_repo import CycleRecordRepo, FrequencyRevision, RescanSaveOutcome
 from src.repo.machine_repo import MachineRepo
 from src.repo.sqlite_config import DATABASE_WRITE_LOCK
 
@@ -704,24 +704,45 @@ class CycleRecordService:
         ]
 
     def save_rescan_result(
-        self, cycle_id: str, month_path: Path, items: list[dict[str, str]], stop_requested: Event,
-    ) -> bool:
-        """保存重扫终选的正式文字，并在频率齐备时结案。
+        self,
+        cycle_id: str,
+        month_path: Path,
+        items: list[dict[str, str]],
+        retained_names: list[str],
+        stop_requested: Event,
+    ) -> RescanSaveOutcome:
+        """保存重扫文字，自动结案后按来源帧清理证据。
 
         Args:
             cycle_id: 候选周期编号。
             month_path: 扫描定位的月库路径。
             items: OCR 已终选的分类文字。
+            retained_names: 正式文字来源帧对应的去重文件名。
             stop_requested: 已取消的周期不再写入。
 
         Returns:
-            是否在人工提交前写入了结果。
+            未写入、写回后待复核或已自动结案。
         """
+        from src.service.evidence_service import EvidenceService
+
         reviewed_lines = json.dumps(items, ensure_ascii=False)
-        with DATABASE_WRITE_LOCK:
-            return self.cycle_record_repo.save_rescan_result(
-                cycle_id, month_path, reviewed_lines, datetime.now(timezone.utc).isoformat(), stop_requested,
-            )
+        retained_json = json.dumps(retained_names, ensure_ascii=False)
+        # 提交和删图共用周期锁，删图回写状态时再取得写库锁。
+        with self._get_cleanup_lock(cycle_id):
+            with DATABASE_WRITE_LOCK:
+                outcome = self.cycle_record_repo.save_rescan_result(
+                    cycle_id, month_path, reviewed_lines, datetime.now(timezone.utc).isoformat(),
+                    retained_json, stop_requested,
+                )
+            if outcome == "reviewed" and not stop_requested.is_set():
+                try:
+                    cleanup_result = EvidenceService(self).cleanup_unretained_images(cycle_id, month_path=month_path)
+                except Exception:
+                    logger.exception("重扫结案后证据清理失败 cycle_id=%s", cycle_id)
+                else:
+                    if cleanup_result["cleanup_pending"]:
+                        logger.warning("重扫结案后仍有未留存证据待清理 cycle_id=%s", cycle_id)
+        return outcome
 
     def complete_review(
         self,

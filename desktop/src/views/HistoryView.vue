@@ -25,6 +25,7 @@ import { computeCycleDurationSec, splitOcrSlots } from '../lib/ocrSlots'
 import {
   textLengthOptions,
   type CycleRecord,
+  type EvidenceCleanupResult,
   type EvidenceImage,
   type FrequencyRange,
   type ReviewItem,
@@ -682,12 +683,14 @@ function removeAppliedFilter(key: string) {
 }
 
 /**
- * 生成未选中证据图片的清理失败提示。
+ * 生成未留存证据图片的待清理提示。
  * Args: failedCount: 清理失败的图片数量。
- * Returns: 提示文字，说明复核结果已保存但仍需重新清理。
+ * Returns: 区分等待清理和清理失败的提示文字。
  */
 function cleanupMessage(failedCount: number) {
-  return `复核结果已保存，但有 ${failedCount} 张未选中图片清理失败，请重新清理。`
+  return failedCount === 0
+    ? '复核结果已保存，未留存图片等待清理。'
+    : `复核结果已保存，但有 ${failedCount} 张未留存图片清理失败，请重新清理。`
 }
 
 // 详情记录的失败数量提供默认提示，本次操作的错误优先显示。
@@ -1010,12 +1013,12 @@ async function retryCleanup() {
   cleanupRetrying.value = true
   saveError.value = ''
   try {
-    const result = await api<ReviewResult>(
+    const result = await api<EvidenceCleanupResult>(
       `/records/${encodeURIComponent(record.value.cycle_id)}/review/cleanup`,
       { method: 'POST' },
     )
     const cleanupPending = result?.cleanup_pending === true
-    const cleanupFailedCount = result?.cleanup_failed_count ?? 0
+    const cleanupFailedCount = result?.failed_count ?? 0
     cleanupError.value = cleanupPending ? cleanupMessage(cleanupFailedCount) : ''
     if (!cleanupPending) saveMessage.value = '复核结果已保存，证据图片已清理。'
     await readDetail()

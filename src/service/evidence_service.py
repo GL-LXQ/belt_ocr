@@ -335,7 +335,7 @@ class EvidenceService:
             dict  # 包含 deleted_count、failed_count 和 cleanup_pending
         """
         if record is None:
-            record = self.cycle_record_service.get_record(cycle_id)["record"]
+            record = self.cycle_record_service.get_record(cycle_id, month_path=month_path)["record"]
         if record is None:
             raise NotFoundError("周期记录不存在。")
 

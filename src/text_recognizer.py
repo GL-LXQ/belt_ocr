@@ -1066,8 +1066,7 @@ class TextRecognizer:
         # 按正式字的实际来源帧索引证据图片。
         result = self.select_cycle_text(frame_results, self.final_text_min_confidence, ocr_debug=ocr_debug)
         frames_by_id = {frame.frame_id: frame for frame in frames}
-        evidence_ids = dict.fromkeys(frame_id for sources in result.line_frame_ids for frame_id in sources)
-        return replace(result, selected_frames=tuple(frames_by_id[frame_id] for frame_id in evidence_ids))
+        return replace(result, selected_frames=tuple(frames_by_id[frame_id] for frame_id in result.evidence_frame_ids))
 
     @classmethod
     def select_cycle_text(

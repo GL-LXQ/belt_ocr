@@ -214,6 +214,11 @@ export interface ReviewResult {
   cleanup_failed_count: number
   cleanup_pending: boolean
 }
+export interface EvidenceCleanupResult {
+  deleted_count: number
+  failed_count: number
+  cleanup_pending: boolean
+}
 export type Configuration = Record<
   string,
   string | number | boolean | null | (number | string | boolean | null)[]

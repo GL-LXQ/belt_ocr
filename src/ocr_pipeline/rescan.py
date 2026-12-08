@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 from .ocr_engine import BeltOCREngine
+from .types import RescanResult
 from src.models import OCRResult
 from src.text_recognizer import TextRecognizer
 
@@ -22,14 +23,24 @@ def score_rescan_result(result: OCRResult) -> tuple[bool, int, int, float]:
     return result.review_reason is None, len(categories), result.recognized_vote_count, confidence
 
 
-def select_rescan_text(results: tuple[list[dict], list[dict]], minimum_confidence: float) -> tuple[str, ...]:
-    """仅返回严格胜出且同时识别出长码和 8 位编号的正式文字。"""
+def select_rescan_text(results: tuple[list[dict], list[dict]], minimum_confidence: float) -> RescanResult | None:
+    """仅返回严格胜出且同时识别出长码和 8 位编号的正式文字及来源帧。
+
+    Args:
+        results: 两个方向累计的识别结果，每帧带整轮原图索引。
+        minimum_confidence: 正式文字的最低置信度。
+
+    Returns:
+        胜出方向的正式文字与去重来源帧，或无有效结果。
+    """
     direction_results = [TextRecognizer.select_cycle_text(frames, minimum_confidence) for frames in results]
     first, second = map(score_rescan_result, direction_results)
     if first == second:
-        return ()
+        return None
     winner = direction_results[0 if first > second else 1]
-    return winner.recognized_lines if winner.review_reason is None else ()
+    if winner.review_reason is not None:
+        return None
+    return RescanResult(winner.recognized_lines, tuple(int(frame_id) for frame_id in winner.evidence_frame_ids))
 
 
 def receive_rescan_images(
@@ -80,7 +91,7 @@ def _recognize_rescan_direction(
         frame_indices: 本批图片在整轮中的索引。
 
     Returns:
-        按帧序排列的文字块和整轮帧索引。
+        按帧序排列的文字块和基于整轮帧索引的字符串编号。
     """
     plans = engine.backend.detect_rescan_batch(images)
     selected = [offset for offset, (_, plan) in enumerate(plans) if plan["crops"]]
@@ -90,7 +101,7 @@ def _recognize_rescan_direction(
         [images[offset] for offset in selected], [plans[offset] for offset in selected],
     )
     return [
-        {"frame_id": frame_indices[offset], "blocks": engine.build_result(lines, metadata[offset])["blocks"]}
+        {"frame_id": str(frame_indices[offset]), "blocks": engine.build_result(lines, metadata[offset])["blocks"]}
         for offset, lines in zip(selected, detected)
     ]
 
@@ -105,7 +116,7 @@ def run_rescan_request(connection, request_id: int, frame_count: int, engine: Be
         engine: 批内复用的已初始化 OCR 引擎。
 
     Returns:
-        通过 IPC 发送胜出文字，证据解码错误单独反馈后继续等待下一周期。
+        通过 IPC 发送胜出文字及来源帧，证据解码错误单独反馈后继续等待下一周期。
     """
     configuration = engine.config.ocr
     batch_size = configuration.image_batch_size
@@ -132,5 +143,5 @@ def run_rescan_request(connection, request_id: int, frame_count: int, engine: Be
         connection.send(("rescan_image_error", request_id, str(error)))
         return
 
-    texts = select_rescan_text(results, configuration.final_text_min_confidence)
-    connection.send(("rescan_complete", request_id, texts))
+    selection = select_rescan_text(results, configuration.final_text_min_confidence)
+    connection.send(("rescan_complete", request_id, selection))

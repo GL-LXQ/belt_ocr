@@ -74,6 +74,11 @@ class OCRResult:
     backup_lines: tuple[str, ...] = ()  # 按票序保留的长文本和 8 位备用编号
     recognized_vote_count: int = 0  # 入选正式字的累计有效票数
 
+    @property
+    def evidence_frame_ids(self) -> tuple[str, ...]:
+        """按正式文字顺序返回去重的来源帧编号。"""
+        return tuple(dict.fromkeys(frame_id for sources in self.line_frame_ids for frame_id in sources))
+
 
 @dataclass(frozen=True)
 class CaptureResult:

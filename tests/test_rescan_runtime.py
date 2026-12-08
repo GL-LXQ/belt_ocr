@@ -3,6 +3,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
+from pathlib import Path
 import sqlite3
 from threading import Event
 from types import SimpleNamespace
@@ -15,11 +16,14 @@ import pytest
 from src.api.app import create_app, shutdown_runtime
 from src.config_util import ScheduledRescanConfig, load_config
 from src.database import Database
+from src.evidence_storage import FREQUENCY_IMAGE_PATH
 from src.exceptions import HardwareOwnershipError, OcrAbortedError, OcrProcessError
+from src.ocr_pipeline.types import RescanResult
 from src.runtime import runtime_host
 from src.runtime.hardware_lock import HardwareOwnershipLock
-from src.service import cycle_rescan_service
+from src.service import cycle_rescan_service, evidence_service
 from src.service.cycle_rescan_service import RescanCleanupError
+from src.service.evidence_service import EvidenceService
 from test_cycle_record_edit import insert_cycle
 
 
@@ -398,7 +402,7 @@ async def test_scheduled_cutoff_stops_inflight_ocr_and_keeps_saved_results(
             else:
                 cycle_id = arguments[1]
                 if cycle_id == saved.cycle_id:
-                    return ("RESCANNED01", "9876543B")
+                    return RescanResult(("RESCANNED01", "9876543B"), (1,))
                 assert cycle_id == interrupted.cycle_id
             inflight.set()
             await aborted.wait()
@@ -440,6 +444,7 @@ async def test_scheduled_cutoff_stops_inflight_ocr_and_keeps_saved_results(
                     {"category": "long", "text": "RESCANNED01"}, {"category": "8", "text": "9876543B"},
                 ]
                 assert saved_record["reviewed_at"] is not None
+                assert saved_record["retained_evidence_filenames"] == ["keep.jpg"]
             assert interrupted_record["reviewed_lines"] is None
             assert host.rescan_counts == {
                 "updated": int(case != "initialization"), "unchanged": 0, "skipped": 0, "failed": 0,
@@ -459,6 +464,116 @@ async def test_scheduled_cutoff_stops_inflight_ocr_and_keeps_saved_results(
         finally:
             if host.retained_lock is not None:
                 host.retained_lock.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["file_in_use", "cleanup_error", "stop_after_commit"])
+async def test_scheduled_rescan_isolates_evidence_cleanup_from_committed_result(
+    rescan_app, isolated_lock, cutoff_clock, monkeypatch, caplog, case,
+):
+    app = rescan_app
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50001))
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1/api/v1/", headers={"Authorization": f"Bearer {'r' * 32}"},
+    ) as client:
+        state = app.state
+        host = state.runtime_host
+        records = state.cycle_record_service
+        repo = records.cycle_record_repo
+        database = Database(load_config(host.configuration_directory))
+        finish_time = datetime.now(timezone.utc) - timedelta(minutes=1)
+        first = insert_cycle(
+            database, "first", pending=True, review_reason="缺少 >8位", finish_time=finish_time.isoformat(),
+        )
+        insert_cycle(
+            database, "next", pending=True, review_reason="缺少 >8位",
+            finish_time=(finish_time - timedelta(seconds=1)).isoformat(),
+        )
+        (first.evidence_directory / "spare.jpg").write_bytes(b"spare")
+        committed_lines = ("RESCANNED01", "9876543B")
+        active_task = asyncio.get_running_loop().create_future()
+
+        async def run_operation(operation, *arguments):
+            if operation == process.initialize:
+                active_task.set_result(asyncio.current_task())
+            return operation(*arguments)
+
+        def infer(machine_id, cycle_id, frame_count, read_frame, timeout_seconds):
+            frames = [read_frame(index) for index in range(frame_count)]
+            return RescanResult(committed_lines, (frames.index(b"keep.jpg"),))
+
+        process = SimpleNamespace(
+            initialize=Mock(), rescan_cycle=Mock(side_effect=infer), run_operation=run_operation,
+            request_abort=Mock(), close_async=AsyncMock(),
+        )
+        monkeypatch.setattr(cycle_rescan_service, "OcrProcess", lambda *args, **kwargs: process)
+
+        stopped = case == "stop_after_commit"
+        with monkeypatch.context() as fault:
+            if case == "file_in_use":
+                original_unlink = Path.unlink
+
+                def unlink(path, *args, **kwargs):
+                    if path == first.evidence_directory / "extra.jpg":
+                        raise PermissionError("图片正被占用")
+                    return original_unlink(path, *args, **kwargs)
+
+                fault.setattr(Path, "unlink", unlink)
+                fault.setattr(evidence_service, "EVIDENCE_DELETE_RETRY_DELAYS", ())
+            elif case == "cleanup_error":
+                original_cleanup = EvidenceService.cleanup_unretained_images
+
+                def cleanup(service, cycle_id, **kwargs):
+                    if cycle_id == first.cycle_id:
+                        raise OSError("即时清理失败")
+                    return original_cleanup(service, cycle_id, **kwargs)
+
+                fault.setattr(EvidenceService, "cleanup_unretained_images", cleanup)
+            else:
+                original_save = repo.save_rescan_result
+
+                def save_then_stop(*args, **kwargs):
+                    outcome = original_save(*args, **kwargs)
+                    assert outcome == "reviewed"
+                    host.rescan_stop_requested.set()
+                    return outcome
+
+                fault.setattr(repo, "save_rescan_result", save_then_stop)
+
+            schedule_rescan(state, cutoff_clock)
+            async with asyncio.timeout(2):
+                task = await active_task
+                await task
+
+        retained_path = first.evidence_directory / "keep.jpg"
+        extra_path = first.evidence_directory / "extra.jpg"
+        assert retained_path.is_file() and extra_path.is_file()
+        assert (first.evidence_directory / FREQUENCY_IMAGE_PATH).is_file()
+        assert (first.evidence_directory / "spare.jpg").is_file() == (case != "file_in_use")
+        assert process.rescan_cycle.call_count == (1 if stopped else 2)
+        assert host.rescan_status == "idle"
+        assert state.abnormal_event_service.list_events(system_only=True)["events"] == []
+        record = records.get_record(first.cycle_id)["record"]
+        assert host.rescan_counts["updated"] == (1 if stopped else 2)
+        assert host.rescan_counts["failed"] == 0
+        assert record["reviewed_lines"] == committed_lines and record["reviewed_at"] is not None
+        assert record["retained_evidence_filenames"] == ["keep.jpg"]
+        assert record["evidence_cleanup_pending"]
+        assert record["evidence_cleanup_failed_count"] == int(case == "file_in_use")
+        if not stopped:
+            assert "清理失败" in caplog.text
+        response = await client.get("records/first/evidence")
+        evidence = response.json()["data"]
+        assert [image["filename"] for image in evidence["images"]] == ["keep.jpg"]
+        assert evidence["frequency_image"]["filename"] == "frequency.jpg"
+
+        if case == "cleanup_error":
+            response = await client.post("records/first/review/cleanup")
+            assert response.status_code == 200 and not response.json()["data"]["cleanup_pending"]
+        else:
+            await asyncio.to_thread(records.cleanup_pending_evidence, Event())
+        assert not records.get_record(first.cycle_id)["record"]["evidence_cleanup_pending"]
+        assert not extra_path.exists() and retained_path.is_file()
 
 
 @pytest.mark.asyncio

@@ -11,6 +11,14 @@ class TextOrientationUnknownError(Exception):
 
 
 @dataclass(frozen=True)
+class RescanResult:
+    """保存重扫胜出的正式文字及其在整轮原图中的去重索引。"""
+
+    texts: tuple[str, ...]
+    frame_indices: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class OCRLine:
     text: str
     bbox: List[int]

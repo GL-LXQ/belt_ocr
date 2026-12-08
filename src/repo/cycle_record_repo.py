@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from typing import Literal
 
 from src.exceptions import CommitIntegrityConflictError, HistoryReadError, MonthSchemaError
 from src.repo.sqlite_config import (
@@ -23,6 +24,7 @@ from src.repo.sqlite_config import (
 )
 
 logger = logging.getLogger(__name__)
+RescanSaveOutcome = Literal["not_updated", "pending_review", "reviewed"]
 
 # 只读连接也可能因 WAL 恢复、共享内存权限或文件锁而失败。
 MONTH_READ_ERRORS = {
@@ -1349,8 +1351,9 @@ class CycleRecordRepo:
         month_path: Path,
         reviewed_lines: str,
         reviewed_at: str,
+        retained_evidence_filenames: str,
         stop_requested: Event,
-    ) -> bool:
+    ) -> RescanSaveOutcome:
         """只更新符合重扫条件的记录，频率齐备时同时结案。
 
         Args:
@@ -1358,21 +1361,30 @@ class CycleRecordRepo:
             month_path: 候选扫描已定位的月库。
             reviewed_lines: 已终选的分类文字 JSON。
             reviewed_at: 自动结案采用的 UTC ISO 时间。
+            retained_evidence_filenames: 本次正式文字的来源文件名 JSON，仅结案时保存。
             stop_requested: 已取消的周期在取得事务后不写入。
 
         Returns:
-            是否成功写入重扫结果。
+            未更新、仅写回复核文字或已自动结案。
         """
-        return self._update_record(
+        # 同一条件决定结案时间、留存清单和待清理状态。
+        can_close = "final_frequency_hz IS NOT NULL AND instr(COALESCE(review_reason, ''), '缺少频率') = 0"
+        result = self._update_record(
             cycle_id,
-            "UPDATE cycle_records SET reviewed_lines = ?, reviewed_at = CASE "
-            "WHEN final_frequency_hz IS NOT NULL AND instr(COALESCE(review_reason, ''), '缺少频率') = 0 "
-            "THEN ? ELSE reviewed_at END "
+            "UPDATE cycle_records SET reviewed_lines = ?, "
+            f"reviewed_at = CASE WHEN {can_close} THEN ? ELSE reviewed_at END, "
+            f"retained_evidence_filenames = CASE WHEN {can_close} THEN ? ELSE retained_evidence_filenames END, "
+            f"evidence_cleanup_pending = CASE WHEN {can_close} THEN 1 ELSE evidence_cleanup_pending END, "
+            f"evidence_cleanup_failed_count = CASE WHEN {can_close} THEN 0 ELSE evidence_cleanup_failed_count END "
             "WHERE cycle_id = ? AND needs_review = 1 AND reviewed_at IS NULL AND reviewed_lines IS NULL",
-            (reviewed_lines, reviewed_at, cycle_id),
+            (reviewed_lines, reviewed_at, retained_evidence_filenames, cycle_id),
             month_path=month_path,
+            returning="reviewed_at",
             stop_requested=stop_requested,
         )
+        if result is None:
+            return "not_updated"
+        return "reviewed" if result["reviewed_at"] is not None else "pending_review"
 
     def complete_review(
         self,
@@ -1422,7 +1434,7 @@ class CycleRecordRepo:
             f"UPDATE cycle_records SET {assignments}, evidence_cleanup_pending = 1, evidence_cleanup_failed_count = 0 "
             "WHERE cycle_id = ? AND needs_review = 1 AND reviewed_at IS NULL" + baseline_condition,
             parameters,
-        )
+        ) is not None
 
     def update_record(
         self,
@@ -1459,7 +1471,7 @@ class CycleRecordRepo:
             f"UPDATE cycle_records SET {', '.join(assignments)} "
             "WHERE cycle_id = ? AND (needs_review = 0 OR reviewed_at IS NOT NULL)",
             (*parameters, cycle_id),
-        )
+        ) is not None
 
     def update_frequency(self, cycle_id: str, frequency: FrequencyRevision) -> bool:
         """更新正常或已复核周期的频率。
@@ -1518,7 +1530,7 @@ class CycleRecordRepo:
             "WHERE cycle_id = ? AND reviewed_at IS NOT NULL AND retained_evidence_filenames IS NOT NULL",
             (int(cleanup_pending), failed_count, cycle_id),
             month_path=month_path,
-        )
+        ) is not None
 
     def _update_record(
         self,
@@ -1527,21 +1539,28 @@ class CycleRecordRepo:
         parameters: tuple,
         *,
         month_path: Path | None = None,
+        returning: str = "1",
         stop_requested: Event | None = None,
-    ) -> bool:
+    ) -> sqlite3.Row | None:
         """执行单条周期条件更新，遇到 SQLite 写锁竞争时重新连接并重试一次。"""
         for attempt_number in range(2):
             try:
                 # 在定位周期的同一连接内更新，写事务的异常由原有重试流程处理。
                 with self._locate_record(cycle_id, month_path=month_path, write_attempt=attempt_number) as match:
                     if match is None:
-                        return False
+                        return None
                     connection = match[1]
                     with connection:
                         connection.execute("BEGIN IMMEDIATE")
                         if stop_requested is not None and stop_requested.is_set():
-                            return False
-                        return connection.execute(statement, parameters).rowcount == 1
+                            return None
+                        result = connection.execute(f"{statement} RETURNING {returning}", parameters).fetchone()
+
+                        # 写入或更新索引期间收到停止时，整条更新一并回滚。
+                        if stop_requested is not None and stop_requested.is_set():
+                            connection.rollback()
+                            return None
+                        return result
             except sqlite3.OperationalError as error:
                 if not is_sqlite_busy_error(error) or attempt_number == 1:
                     raise
