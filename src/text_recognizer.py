@@ -1208,12 +1208,13 @@ class TextRecognizer:
         # 正式文字按类别展示，入选的 8 位编号按完整编号升序排列。
         selected_candidates.sort(key=lambda line: (TEXT_CATEGORY_ORDER[line["category"]], line["recognized_text"]))
 
-        # 全部落空或缺少 8 位编号时交给人工复核。
-        review_reason = None
-        if not selected_candidates:
-            review_reason = "未识别出有效文字"
-        elif not category_counts["8 位"]:
-            review_reason = "缺少 8位"
+        # 长码和 8 位编号均须入选，缺项按类别顺序列出。
+        review_reason = "未识别出有效文字"
+        if selected_candidates:
+            review_reason = "；".join(
+                reason for category, reason in ((">8 位", "缺少 >8位"), ("8 位", "缺少 8位"))
+                if not category_counts[category]
+            ) or None
 
         # 调试报告沿用本轮实际票序与证据来源。
         if ocr_debug is not None:

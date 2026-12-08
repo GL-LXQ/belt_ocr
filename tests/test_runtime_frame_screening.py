@@ -1902,9 +1902,11 @@ async def test_monitor_stop_during_first_read_discards_cancelled_tail_safely(
         ("无法确定文字方向", (1, 2, 3, 4, 5, 6, 8), False),
         ("未识别出有效文字", (1, 2, 3, 4, 5, 6, 8), False),
         ("缺少 8位", (1, 2, 3, 4, 5, 6, 8), False),
+        ("缺少 >8位", (1, 2, 3, 4, 5, 6, 8), False),
+        ("缺少 >8位；缺少 8位", (1, 2, 3, 4, 5, 6, 8), False),
         ("缺少 8位", (1, 2, 3, 4, 5, 6, 8), True),
     ],
-    ids=["screening", "orientation", "no-text", "missing-eight", "diagnostics"],
+    ids=["screening", "orientation", "no-text", "missing-eight", "missing-long", "missing-both", "diagnostics"],
 )
 async def test_ocr_review_saves_window_and_det_frames(
     tmp_path, monkeypatch, review_reason, expected_indices, diagnostics_enabled,
@@ -1948,7 +1950,12 @@ async def test_ocr_review_saves_window_and_det_frames(
                 return [{"blocks": [], "review_reason": review_reason} for _ in prepared_frames]
             if review_reason == "未识别出有效文字":
                 return [{"blocks": []} for _ in prepared_frames]
-            line = {"text": "BELT20260414A", "bbox": [10, 10, 80, 40], "confidence": 0.99}
+            text = {
+                "缺少 8位": "BELT20260414A",
+                "缺少 >8位": "1234567A",
+                "缺少 >8位；缺少 8位": "123",
+            }[review_reason]
+            line = {"text": text, "bbox": [10, 10, 80, 40], "confidence": 0.99}
             return [{"blocks": [{"lines": [line]}]} for _ in prepared_frames]
 
         async def recognize(process, cycle_id, frames, qualified, *, ocr_debug=None):

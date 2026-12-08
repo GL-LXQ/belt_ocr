@@ -66,14 +66,17 @@ def run_worker_with_test_backend(connection, config_path, *, behavior):
                     "image_index": 0,
                 })
 
-            return [[OCRLine("1234567A", [220, 50, 340, 90], 0.98)]]
+            lines = [OCRLine("1234567A", [220, 50, 340, 90], 0.98)]
+            if behavior != "missing-long":
+                lines.append(OCRLine("BELT20260414A", [460, 110, 720, 150], 0.98))
+            return [lines]
 
     backends.PaddleOCRBackend = TestBackend
     run_ocr_worker(connection, config_path)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("behavior", ["disabled", "enabled", "error", "timeout"])
+@pytest.mark.parametrize("behavior", ["disabled", "enabled", "missing-long", "error", "timeout"])
 async def test_cycle_debug_uses_real_ocr_process_and_ipc(tmp_path, monkeypatch, behavior):
     """通过真实进程入口识别，检查文字终选、失败归属及离线报告。"""
     diagnostics_enabled = behavior != "disabled"
@@ -142,6 +145,8 @@ async def test_cycle_debug_uses_real_ocr_process_and_ipc(tmp_path, monkeypatch, 
     try:
         await recognizer.initialize_async()
         assert process.process_id is not None and process.process_id != os.getpid()
+        expected_reason = "缺少 >8位" if behavior == "missing-long" else None
+        expected_lines = ("1234567A",) if expected_reason else ("BELT20260414A", "1234567A")
         if behavior in {"timeout", "error"}:
             # 进程首因交给周期完成回调，正常识别结果事件入口没有重复上报。
             with pytest.raises(OcrProcessError) as fault:
@@ -160,8 +165,8 @@ async def test_cycle_debug_uses_real_ocr_process_and_ipc(tmp_path, monkeypatch, 
             event = published_events.await_args.args[0]
             assert event.event_type == EventType.OCR_COMPLETED
             await runtime.process_event(event)
-            assert cycle.ocr_result.recognized_lines == ("1234567A",)
-            assert cycle.ocr_result.review_reason is None
+            assert cycle.ocr_result.recognized_lines == expected_lines
+            assert cycle.ocr_result.review_reason == expected_reason
             assert [saved.frame_id for saved in cycle.ocr_result.selected_frames] == ["capture-ipc-1"]
 
         if writer is None:
@@ -186,8 +191,9 @@ async def test_cycle_debug_uses_real_ocr_process_and_ipc(tmp_path, monkeypatch, 
             assert report["ocr_final"]["error"] == str(fault.value)
             assert report_frame["stage_outcome"] == "ocr"
         else:
-            assert report["status"] == "completed"
-            assert report["ocr_final"]["recognized_lines"] == ["1234567A"]
+            assert report["status"] == ("review" if expected_reason else "completed")
+            assert report["ocr_final"]["recognized_lines"] == list(expected_lines)
+            assert report["ocr_final"]["review_reason"] == expected_reason
             assert report["ocr_final"]["orientation"]["direction"] == 0
             assert report["timings"]["ocr_stages"]["first_det_ms"] == 12.5
             detection = report_frame["ocr"]["detection"]

@@ -377,10 +377,11 @@ async def test_scheduled_cutoff_stops_inflight_ocr_and_keeps_saved_results(
         database = Database(load_config(host.configuration_directory))
         finish_time = datetime.now(timezone.utc) - timedelta(minutes=1)
         saved = insert_cycle(
-            database, "saved", pending=True, review_reason="缺少 8位", finish_time=finish_time.isoformat(),
+            database, "saved", lines=("1234567A",), pending=True, review_reason="缺少 >8位",
+            finish_time=finish_time.isoformat(),
         )
         interrupted = insert_cycle(
-            database, "interrupted", pending=True, review_reason="缺少 8位",
+            database, "interrupted", lines=("003",), pending=True, review_reason="缺少 >8位；缺少 8位",
             finish_time=(finish_time - timedelta(seconds=1)).isoformat(),
         )
 
@@ -397,7 +398,7 @@ async def test_scheduled_cutoff_stops_inflight_ocr_and_keeps_saved_results(
             else:
                 cycle_id = arguments[1]
                 if cycle_id == saved.cycle_id:
-                    return ("9876543B",)
+                    return ("RESCANNED01", "9876543B")
                 assert cycle_id == interrupted.cycle_id
             inflight.set()
             await aborted.wait()
@@ -435,7 +436,10 @@ async def test_scheduled_cutoff_stops_inflight_ocr_and_keeps_saved_results(
             if case == "initialization":
                 assert saved_record["reviewed_items"] is None
             else:
-                assert saved_record["reviewed_items"] == [{"category": "8", "text": "9876543B"}]
+                assert saved_record["reviewed_items"] == [
+                    {"category": "long", "text": "RESCANNED01"}, {"category": "8", "text": "9876543B"},
+                ]
+                assert saved_record["reviewed_at"] is not None
             assert interrupted_record["reviewed_lines"] is None
             assert host.rescan_counts == {
                 "updated": int(case != "initialization"), "unchanged": 0, "skipped": 0, "failed": 0,

@@ -105,7 +105,7 @@ async def test_simulation_preserves_evidence_format_and_injects_frequency(
         (evidence_directory / f"frame-1.{saved_format}").write_bytes(image_data)
 
     # 只模拟事件确认和 OCR 完成状态，不连接相机或业务库。
-    review_reason = "文字需要复核" if scenario == "review" else None
+    review_reason = "缺少 >8位" if scenario == "review" else None
     cycle = SimpleNamespace(
         cycle_id="cycle-1",
         ocr_result=SimpleNamespace(review_reason=review_reason),
@@ -174,7 +174,7 @@ async def test_simulation_preserves_evidence_format_and_injects_frequency(
     )
     record = {
         "machine_id": "1",
-        "recognized_lines": ("1234567A",),
+        "recognized_lines": ("1234567A",) if review_reason else ("BELT20260414A", "1234567A"),
         "backup_lines": ("7654321B",),
         "needs_review": scenario == "review",
         "review_reason": review_reason,
@@ -191,6 +191,7 @@ async def test_simulation_preserves_evidence_format_and_injects_frequency(
     result = await simulation_module.run_cycle_simulation(scenario)
     assert result["evidence_image_format"] == image_format
     assert result["evidence_count"] == 1
+    assert result["review_reason"] == review_reason
     assert result["backup_lines"] == ("7654321B",)
     assert result["final_frequency_hz"] == 50.0
     assert machine_factory.call_args.args[1].evidence_image_format == image_format
@@ -214,7 +215,7 @@ def test_simulation_cli_displays_saved_format_and_evidence_count(
         return_value={
             "cycle_id": "cycle-1",
             "machine_id": "1",
-            "recognized_lines": ("1234567A",),
+            "recognized_lines": ("BELT20260414A", "1234567A"),
             "backup_lines": ("7654321B",),
             "needs_review": False,
             "final_frequency_hz": 50.0,

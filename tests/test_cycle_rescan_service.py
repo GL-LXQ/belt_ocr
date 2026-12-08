@@ -94,7 +94,7 @@ async def test_one_child_reused_across_writes_and_unavailable_evidence(rescan, s
         assert frame_count == 1 and read_frame(0) == b"belt"
         if cycle_id == "broken":
             raise RescanImageError("原图无法解码")
-        return ("1234567A", "001") if cycle_id == "saved" else ()
+        return ("RESCANNED01", "1234567A", "001") if cycle_id == "saved" else ()
 
     process.rescan_cycle.side_effect = infer
     stopped = Event()
@@ -108,7 +108,11 @@ async def test_one_child_reused_across_writes_and_unavailable_evidence(rescan, s
     process.close_async.assert_awaited_once()
     assert outcomes == ["updated", "failed", "unchanged", "skipped"]
     records.save_rescan_result.assert_called_once_with(
-        "saved", month, [{"category": "8", "text": "1234567A"}, {"category": "3", "text": "001"}], stopped,
+        "saved", month, [
+            {"category": "long", "text": "RESCANNED01"},
+            {"category": "8", "text": "1234567A"},
+            {"category": "3", "text": "001"},
+        ], stopped,
     )
 
 

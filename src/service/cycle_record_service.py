@@ -24,7 +24,7 @@ from src.repo.sqlite_config import DATABASE_WRITE_LOCK
 
 ALPHANUMERIC_PATTERN = re.compile(r"^[A-Za-z0-9]+$")
 WHITESPACE_PATTERN = re.compile(r"\s+")
-RESCAN_REVIEW_REASONS = frozenset({"初筛无合格图片", "无法确定文字方向", "未识别出有效文字", "缺少 8位"})
+RESCAN_REVIEW_REASONS = frozenset({"初筛无合格图片", "无法确定文字方向", "未识别出有效文字", "缺少 >8位", "缺少 8位"})
 REVIEW_BASELINE_CHANGED = "复核结果已更新，请重新读取后提交。"
 logger = logging.getLogger(__name__)
 

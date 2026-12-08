@@ -245,7 +245,7 @@ async def run_cycle_simulation(scenario: str, *, input_is_roi: bool = False) -> 
             {
                 "cycle_id": "abc123",  # 本轮唯一周期编号
                 "machine_id": "1",  # 所选机器编号
-                "recognized_lines": ("1234567A",),  # 标准化后的正式识别文字
+                "recognized_lines": ("BELT20260414A", "1234567A"),  # 标准化后的正式识别文字
                 "backup_lines": (),  # 本轮有效的备用检索文字
                 "needs_review": False,  # 历史记录复核状态
                 "final_frequency_hz": 50.0,  # 最终模拟频率

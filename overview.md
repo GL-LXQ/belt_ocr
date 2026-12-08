@@ -21,7 +21,7 @@
 4. **证据保存与周期落库**：`MachineRuntime.try_finalize_cycle_result` / `store_cycle_result` -> `src/evidence_storage.py` 先存皮带原图（JPG/BMP）与表屏图 `frequency/frequency.jpg`，再经 `DATABASE_WRITE_LOCK` 建/验当月库并幂等落库（`src/database.py:write_cycle_record` -> `src/repo/cycle_record_repo.py:ensure_month_database` / `insert_or_verify_record`）。
 5. **历史检索、人工复核与离线重扫**：
    - 历史与复核：`desktop/src/views/HistoryView.vue` + `composables/useRecords.ts` -> `src/api/cycle_record_routes.py`（`POST /records/{cycle_id}/review`、`PUT /records/{cycle_id}` 及 `/frequency`）-> `src/service/cycle_record_service.py` -> `src/repo/cycle_record_repo.py`（`get_record_page`、`_build_text_condition`）。状态统一为正常（`needs_review = 0`）、待复核（`needs_review = 1 AND reviewed_at IS NULL`）、已复核（`needs_review = 1 AND reviewed_at IS NOT NULL`）；人工复核提交后按留存清单清理未选原图，正常/已复核支持事后编辑。
-   - 手动一键重扫：`POST /api/v1/rescan/start` & `/rescan/stop` -> `src/runtime/runtime_host.py:RuntimeHost` -> `src/service/cycle_rescan_service.py:CycleRescanService` -> `src/ocr_pipeline/rescan.py`。扫描近 30 天含 OCR 复核原因且 `reviewed_lines IS NULL` 的待复核周期，单 OCR 子进程按 `image_batch_size` 单遍全帧处理、每批限时 `ocr_result_timeout_ms`（末批含终选）；各方向独立执行 0°/180° 一检，淘汰无有效文字组或有效组左右贴边的整帧，其余进二检与 REC；周期级四级择优（合法 8 位 > 类别数 > 正式字票数 > 平均置信度），仅严格胜出且含合法 8 位时条件写 `reviewed_lines`（频率齐备同步写 `reviewed_at` 转已复核），保留采集原值、原复核原因与全部原图。
+   - 手动一键重扫：`POST /api/v1/rescan/start` & `/rescan/stop` -> `src/runtime/runtime_host.py:RuntimeHost` -> `src/service/cycle_rescan_service.py:CycleRescanService` -> `src/ocr_pipeline/rescan.py`。扫描近 30 天含 OCR 复核原因且 `reviewed_lines IS NULL` 的待复核周期，原因按 `；` 拆分匹配。单 OCR 子进程按 `image_batch_size` 单遍全帧处理、每批限时 `ocr_result_timeout_ms`（末批含终选）。各方向独立执行 0°/180° 一检，淘汰无有效文字组或有效组左右贴边的整帧，其余进二检与 REC。周期级择优顺序为 OCR 双码通过、类别数、正式字票数、平均置信度。仅严格胜出且 OCR 通过时条件写 `reviewed_lines`，有最终频率且原原因不含 `缺少频率` 才同步写 `reviewed_at`。保留采集原值、原复核原因与全部原图。
    - 定时离线重扫经 `src/runtime/rescan_scheduler.py` 按本地时钟触发，共用宿主和重扫服务，候选按 UTC 向前取 48 小时。`scheduled_rescan` 默认关闭，`start_time` 默认 `02:00`，`end_time` 默认 `06:00`。时刻须为不同的 `HH:MM`，保存后立即更新，磁盘段缺失或无效时告警并停用。启动或改配错过开始时刻直接排下次。计划仅在开始当天、5 分钟容错及截止前尝试，进程内按目标日期和开始时刻防重，时钟大幅回拨时重排。截止早于开始时顺延一天，宿主按本地时钟只停止本轮定时任务。已写回结果保留，正常到点停止回 `idle`，人工或关窗先发出的停止沿用自身文案。占用冲突仅记 INFO，整批失败或清理失败按现有机制写系统异常、合并并推送 SSE。单条证据故障留在重扫进度。普通页与 3D 总览共享进度提示及历史跳转。
 6. **异常事件、三工位总览与相机调试**：
    - 异常事件：`src/repo/abnormal_event_repo.py` -> `src/api/abnormal_event_routes.py` -> `desktop/src/views/AbnormalView.vue`。
@@ -50,7 +50,7 @@
 - **易混术语与文字规格**：
   - **一轮周期**：有效 `START` 到落库或故障结束，**不等于皮带转一圈**；停拍、现场结束、OCR 完成、落库相互独立。
   - **四类文字组**：恒从左向右运动，全周期朝向统一（0° 或 180°）；0° 从左到右为 `>8位`、`8位`（`[0-9]{7}[A-Z]`，≤6 行且各异）、`3位`（`[0-9]{3}`）、`2位`（`[0-9]{2}`），纯 ASCII 字母数字无标点，180° 相反，首尾 `2位` 与 `>8位` 不同框。
-  - **正式字 / 备用字 / 复核证据**：`>8/3/2位` 按“票数↓ → 置信度↓ → 文字↑”取第 1 名，`8位` 取前 6 名升序；`>8位` 第 2～4 名与 `8位` 第 7～9 名存 `backup_lines`。OCR 通过仅存正式字去重帧；四类 OCR 复核（`初筛无合格图片`、`无法确定文字方向`、`未识别出有效文字`、`缺少 8位`）统一保留首帧起 3 秒内初筛原图与 DET 帧（去重）；`缺少频率` 独立触发复核。采集窗内连续缺帧达 `max(1s, 3×帧周期)` 记主库断帧异常事件。
+  - **正式字 / 备用字 / 复核证据**：`>8/3/2位` 按“票数↓ → 置信度↓ → 文字↑”取第 1 名，`8位` 取前 6 名升序。`>8位` 第 2～4 名与 `8位` 第 7～9 名存 `backup_lines`。正式字同时含合法 `>8位` 长码和 `8位` 编号才通过，留正式字去重帧。OCR 复核原因包括 `初筛无合格图片`、`无法确定文字方向`、`未识别出有效文字`、`缺少 >8位`、`缺少 8位`，多个缺项以 `；` 拼接。OCR 复核统一保留首帧起 3 秒内初筛原图与 DET 帧（去重），`缺少频率` 独立触发复核并与已有原因拼接。采集窗内连续缺帧达 `max(1s, 3×帧周期)` 记主库断帧异常事件。
 
 ## 3. 决策与红线
 

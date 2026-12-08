@@ -1,4 +1,4 @@
-"""验证正式文字终选的完整内容投票、证据关联和 8 位规则。"""
+"""验证正式文字终选的完整内容投票、证据关联和复核规则。"""
 
 from types import SimpleNamespace
 
@@ -75,9 +75,16 @@ def test_single_qualified_vote_is_selected(text):
     assert result.recognized_confidences == (0.95,)
 
 
-@pytest.mark.parametrize("first, second", [("ABCDEFGHI", "BCDEFGHIJ"), ("001", "007"), ("14", "19")])
+@pytest.mark.parametrize(
+    "first, second, review_reason",
+    [
+        ("ABCDEFGHI", "BCDEFGHIJ", "缺少 8位"),
+        ("001", "007", "缺少 >8位；缺少 8位"),
+        ("14", "19", "缺少 >8位；缺少 8位"),
+    ],
+)
 @pytest.mark.parametrize("higher_score", [False, True])
-def test_tied_votes_choose_confidence_then_text_and_actual_frame(first, second, higher_score):
+def test_tied_votes_choose_confidence_then_text_and_actual_frame(first, second, review_reason, higher_score):
     result, frames = select_text([[(second, 0.99)], [(first, 0.95 if higher_score else 0.99)]])
     winner = second if higher_score else first
     source = frames[0] if higher_score else frames[1]
@@ -85,7 +92,7 @@ def test_tied_votes_choose_confidence_then_text_and_actual_frame(first, second, 
     assert result.selected_frames == (source,)
     assert result.line_frame_ids == ((source.frame_id,),)
     assert result.recognized_confidences == (0.99,)
-    assert result.review_reason == "缺少 8位"
+    assert result.review_reason == review_reason
 
 
 @pytest.mark.parametrize("reverse_order", [False, True])
@@ -93,7 +100,7 @@ def test_higher_confidence_cannot_outweigh_vote_count(reverse_order):
     lines = [("011", 0.95), ("007", 0.96), ("001", 0.97)] * 2 + [("099", 0.99)]
     result, _ = select_text([list(reversed(lines)) if reverse_order else lines])
     assert result.recognized_lines == ("001",)
-    assert result.review_reason == "缺少 8位"
+    assert result.review_reason == "缺少 >8位；缺少 8位"
 
 
 @pytest.mark.parametrize(
@@ -267,7 +274,7 @@ def test_eight_character_ranking_at_six_result_limit(
     )
     assert result.line_frame_ids == (("frame-1",),) * 6
     assert result.selected_frames == frames
-    assert result.review_reason is None
+    assert result.review_reason == "缺少 >8位"
 
 
 @pytest.mark.parametrize("candidate_count", [0, 1, 5, 6, 7])
@@ -278,7 +285,7 @@ def test_eight_character_count_limit_preserves_review_behavior(candidate_count):
     lines.extend([("ABCDEFGHI", 0.96), ("001", 0.97), ("14", 0.98)])
     result, frames = select_text([lines])
 
-    # 八位编号最多保留六个，只有缺少合格编号时增加复核原因。
+    # 长码已经入选，八位编号最多保留六个，缺少编号时增加复核原因。
     selected_count = min(candidate_count, 6)
     assert result.recognized_lines == ("ABCDEFGHI", *texts[:6], "001", "14")
     assert result.recognized_confidences == (0.96, *((0.95,) * selected_count), 0.97, 0.98)
@@ -397,13 +404,35 @@ def test_separate_columns_can_repeat_categories_or_appear_in_any_order(row_count
     assert result.review_reason is None
 
 
-@pytest.mark.parametrize("category_mask", range(8))
-def test_one_serial_is_sufficient_for_all_optional_category_combinations(category_mask):
-    other_lines = [("BATCH000A", 0.95), ("003", 0.95), ("14", 0.95)]
-    lines = [line for index, line in enumerate(other_lines) if category_mask & (1 << index)]
-    result, _ = select_text([[("1234567A", 0.95), *lines]])
-    assert "1234567A" in result.recognized_lines
-    assert result.review_reason is None
+@pytest.mark.parametrize(
+    "texts, expected_reason",
+    [
+        ((), "未识别出有效文字"),
+        (("1234567A",), "缺少 >8位"),
+        (("BATCH000A",), "缺少 8位"),
+        (("003",), "缺少 >8位；缺少 8位"),
+        (("14",), "缺少 >8位；缺少 8位"),
+        (("BATCH000A", "1234567A"), None),
+        (("BATCH000A", "1234567A", "003"), None),
+        (("BATCH000A", "1234567A", "14"), None),
+        (("BATCH000A", "1234567A", "003", "14"), None),
+    ],
+)
+def test_review_requires_both_long_text_and_eight_character_number(texts, expected_reason):
+    result, _ = select_text([[(text, 0.95) for text in texts]])
+
+    assert result.recognized_lines == texts
+    assert result.review_reason == expected_reason
+
+
+def test_long_text_losing_its_column_vote_does_not_satisfy_review_requirement():
+    result, _ = select_text(
+        [[("BATCH000A", 0.99), ("003", 0.95), ("003", 0.95), ("1234567A", 0.95)]],
+        frame_bounds=[[(0, 40), (0, 40), (0, 40), (60, 100)]],
+    )
+
+    assert result.recognized_lines == ("1234567A", "003")
+    assert result.review_reason == "缺少 >8位"
 
 
 def test_backup_limits_ranking_and_evidence_are_independent():

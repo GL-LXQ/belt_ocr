@@ -21,6 +21,9 @@ from src.ocr_pipeline.types import OCRLine
 from test_two_stage_detection import create_polygon
 
 
+LONG_CODE = "ABCDEFGHI"
+
+
 class SimulatedRescanBackend:
     """通过图像角点区分方向并模拟一检和正式识别。"""
 
@@ -48,12 +51,18 @@ class SimulatedRescanBackend:
         for image, (_, plan) in zip(images, plans):
             assert plan["crops"]
             assert image[0, 0, 0] == 255
-            if image[-1, -1, 0] == 229:
+            marker = int(image[-1, -1, 0])
+            if marker == 229:
                 sleep(0.5)
-            recognized.append([
+            lines = [
                 OCRLine(text="1234567A", bbox=[4, 5, 11, 9], confidence=0.96),
-                OCRLine(text="001", bbox=[18, 5, 25, 9], confidence=0.95),
-            ])
+            ]
+            if marker != 2:
+                lines.extend([
+                    OCRLine(text=LONG_CODE, bbox=[13, 5, 24, 9], confidence=0.97),
+                    OCRLine(text="001", bbox=[26, 5, 33, 9], confidence=0.95),
+                ])
+            recognized.append(lines)
         return recognized
 
 
@@ -75,9 +84,13 @@ def run_edge_rescan_worker(connection, configuration_path, *, reverse_polygons, 
     forward_polygons = [create_polygon(20, 100), create_polygon(700, 780)]
     detection_results = [[{"dt_polys": forward_polygons}], [{"dt_polys": reverse_polygons}]]
     if keep_reverse:
-        detection_results.append([{"dt_polys": [create_polygon(45, 100, 210, 230)]}])
+        detection_results.append([{"dt_polys": [
+            create_polygon(45, 100, 210, 230), create_polygon(139, 158, 210, 230),
+        ]}])
     detection = SimpleNamespace(predict=Mock(side_effect=detection_results))
-    recognition = SimpleNamespace(predict=Mock(return_value=[{"rec_text": "1234567A", "rec_score": 0.99}]))
+    recognition = SimpleNamespace(predict=Mock(return_value=[
+        {"rec_text": LONG_CODE, "rec_score": 0.99}, {"rec_text": "1234567A", "rec_score": 0.99},
+    ]))
     paddle_models = SimpleNamespace(
         TextDetection=Mock(return_value=detection),
         TextRecognition=Mock(return_value=recognition),
@@ -148,33 +161,39 @@ def make_recognized_frames(frames):
     "first, second, expected",
     [
         (
-            [[("1234567A", .99), ("100", .99)]],
-            [[("1234567A", .99), ("001", .99)]],
+            [[(LONG_CODE, .99), ("1234567A", .99), ("100", .99)]],
+            [[(LONG_CODE, .99), ("1234567A", .99), ("001", .99)]],
             (),
         ),
         (
-            [[("ABCDEFGHI", .99), ("100", .99), ("15", .99)] for _ in range(3)],
-            [[("1234567A", .95), ("001", .95)]],
-            ("1234567A", "001"),
+            [[("1234567A", .99), ("100", .99), ("15", .99)] for _ in range(3)],
+            [[(LONG_CODE, .95), ("1234567A", .95)]],
+            (LONG_CODE, "1234567A"),
         ),
         (
-            [[("1234567A", .99)] for _ in range(3)],
-            [[("1234567A", .95), ("001", .95)]],
-            ("1234567A", "001"),
+            [[(LONG_CODE, .99), ("100", .99), ("15", .99)] for _ in range(3)],
+            [[(LONG_CODE, .95), ("1234567A", .95)]],
+            (LONG_CODE, "1234567A"),
         ),
         (
-            [[("1234567A", .99), ("100", .99)]],
-            [[("1234567A", .95), ("001", .95)] for _ in range(2)],
-            ("1234567A", "001"),
+            [[(LONG_CODE, .99), ("1234567A", .99)] for _ in range(3)],
+            [[(LONG_CODE, .95), ("1234567A", .95), ("001", .95)]],
+            (LONG_CODE, "1234567A", "001"),
         ),
         (
-            [[("1234567A", .99), ("100", .99)]],
-            [[("1234567A", .95), ("001", .95)]],
-            ("1234567A", "100"),
+            [[(LONG_CODE, .99), ("1234567A", .99), ("100", .99)]],
+            [[(LONG_CODE, .95), ("1234567A", .95), ("001", .95)] for _ in range(2)],
+            (LONG_CODE, "1234567A", "001"),
         ),
+        (
+            [[(LONG_CODE, .99), ("1234567A", .99), ("100", .99)]],
+            [[(LONG_CODE, .95), ("1234567A", .95), ("001", .95)]],
+            (LONG_CODE, "1234567A", "100"),
+        ),
+        ([[("1234567A", .99)]], [], ()),
         ([[("100", .99)]], [[("001", .98)]], ()),
     ],
-    ids=["tie", "serial", "categories", "votes", "confidence", "no-serial"],
+    ids=["tie", "missing-long", "missing-serial", "categories", "votes", "confidence", "serial-only", "no-serial"],
 )
 def test_scores_whole_direction_with_real_final_selection(first, second, expected):
     directions = make_recognized_frames(first), make_recognized_frames(second)
@@ -201,7 +220,7 @@ async def test_rescan_recovers_rotated_only_frames_and_reuses_single_process(wor
     try:
         result = await worker.run_operation(worker.rescan_cycle, "machine", "cycle-1", frame_count, read_frame, 4.0)
         assert requested == list(range(frame_count))
-        assert result == ("1234567A", "001")
+        assert result == (LONG_CODE, "1234567A", "001")
         result = await worker.run_operation(
             worker.rescan_cycle, "machine", "cycle-zero", 1, lambda _: encode_frame(0), 3.0,
         )
@@ -228,8 +247,11 @@ async def test_rescan_excludes_noise_boxes_before_second_detection(worker_config
     try:
         # 小框仍会被一检看到，但只有旋转后的文字帧能进入二检。
         result = await worker.run_operation(worker.rescan_cycle, "machine", "noise", frame_count, read_frame, 4.0)
-        assert result == ("1234567A", "001")
+        assert result == (LONG_CODE, "1234567A", "001")
         assert requested == list(range(frame_count))
+        assert await worker.run_operation(
+            worker.rescan_cycle, "machine", "cycle-serial-only", 1, lambda _: encode_frame(2), 3.0,
+        ) == ()
     finally:
         await worker.close_async()
 
@@ -238,7 +260,7 @@ async def test_rescan_excludes_noise_boxes_before_second_detection(worker_config
 @pytest.mark.parametrize(
     "reverse_polygons, expected",
     [
-        ([create_polygon(70, 150), create_polygon(1274, 1278, 5, 10)], ("1234567A",)),
+        ([create_polygon(70, 150), create_polygon(1274, 1278, 5, 10)], (LONG_CODE, "1234567A")),
         ([create_polygon(1160, 1250)], ()),
     ],
     ids=["reverse-kept", "both-directions-excluded"],
@@ -283,7 +305,7 @@ async def test_bad_cycle_keeps_worker_ready(worker_config, failure):
         )
         assert result == ()
         result = await worker.run_operation(worker.rescan_cycle, "machine", "next-cycle", 1, lambda _: image_bytes, 2.0)
-        assert result == ("1234567A", "001")
+        assert result == (LONG_CODE, "1234567A", "001")
         assert worker.process_id == process_id
     finally:
         await worker.close_async()
@@ -340,7 +362,7 @@ async def test_multiple_batches_renew_deadline_after_each_completed_batch(worker
         result = await worker.run_operation(worker.rescan_cycle, "machine", "cycle", frame_count, read_frame, timeout)
         assert monotonic() - started > timeout
         assert requested == list(range(frame_count))
-        assert result == ("1234567A", "001")
+        assert result == (LONG_CODE, "1234567A", "001")
     finally:
         await worker.close_async()
 

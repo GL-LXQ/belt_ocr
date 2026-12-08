@@ -147,7 +147,7 @@ def test_eight_characters_are_not_long_text():
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
 
     assert result.recognized_lines == ("1234567A",)
-    assert result.review_reason is None
+    assert result.review_reason == "缺少 >8位"
 
 
 def test_long_text_filters_low_confidence_before_voting():

@@ -15,15 +15,15 @@ class RescanImageDecodeError(Exception):
 
 
 def score_rescan_result(result: OCRResult) -> tuple[bool, int, int, float]:
-    """按合法编号、命中类别、累计票数和正式字平均置信度评分。"""
+    """按 OCR 是否通过、命中类别数、累计票数和正式字平均置信度评分。"""
     # 所有超过八位的文字都属于同一类。
     categories = {min(len(text), 9) for text in result.recognized_lines}
     confidence = fmean(result.recognized_confidences) if result.recognized_confidences else 0.0
-    return 8 in categories, len(categories), result.recognized_vote_count, confidence
+    return result.review_reason is None, len(categories), result.recognized_vote_count, confidence
 
 
 def select_rescan_text(results: tuple[list[dict], list[dict]], minimum_confidence: float) -> tuple[str, ...]:
-    """仅返回严格胜出且符合原有 OCR 正常条件的正式文字。"""
+    """仅返回严格胜出且同时识别出长码和 8 位编号的正式文字。"""
     direction_results = [TextRecognizer.select_cycle_text(frames, minimum_confidence) for frames in results]
     first, second = map(score_rescan_result, direction_results)
     if first == second:
