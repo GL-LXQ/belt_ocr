@@ -1,8 +1,9 @@
-"""按待复核周期编排手动重扫，全批复用一个独立 OCR 进程。"""
+"""按待复核周期编排离线重扫，全批复用一个独立 OCR 进程。"""
 
 import asyncio
 import logging
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from threading import Event
 from typing import Literal
@@ -42,6 +43,7 @@ class CycleRescanService:
         *,
         on_started: Callable[[int], None],
         on_result: Callable[[RescanOutcome], None],
+        scheduled: bool = False,
     ) -> str:
         """扫描最近的待复核周期，再逐条推理和结算。
 
@@ -49,15 +51,20 @@ class CycleRescanService:
             stop_requested: 宿主设置的停止信号。
             on_started: 全部月库扫描完成后接收候选数。
             on_result: 每条已结算记录的结果。
+            scheduled: 定时重扫回看 48 小时，手动重扫回看 30 天。
 
         Returns:
             批次结束后可供用户查看的说明。
         """
-        candidates = await run_blocking_operation(self.records.list_rescan_candidates, stop_requested)
+        rescan_name = "定时重扫" if scheduled else "重扫"
+        scan_options = {"lookback": timedelta(hours=48)} if scheduled else {}
+        candidates = await run_blocking_operation(self.records.list_rescan_candidates, stop_requested, **scan_options)
         if stop_requested.is_set():
-            return "重扫已停止。"
+            return f"{rescan_name}已停止。"
         on_started(len(candidates))
         if not candidates:
+            if scheduled:
+                return "定时重扫已完成，近 48 小时没有待重扫记录。"
             return "近 30 天没有需要重扫的记录。"
 
         # 候选扫描和配置读取成功后才启动专属进程。
@@ -65,7 +72,7 @@ class CycleRescanService:
         config_path = self.configuration_directory / "config.yaml"
         ocr_config = await run_blocking_operation(load_ocr_pipeline_config, config_path)
         if stop_requested.is_set():
-            return "重扫已停止。"
+            return f"{rescan_name}已停止。"
         process = OcrProcess(config_path, image_batch_size=ocr_config.ocr.image_batch_size)
         timeout_seconds = config.ocr_result_timeout_ms / 1000
 
@@ -81,7 +88,9 @@ class CycleRescanService:
             for month_path, cycle_id in candidates:
                 if stop_requested.is_set():
                     break
-                outcome = await self._rescan_record(process, month_path, cycle_id, timeout_seconds, stop_requested)
+                outcome = await self._rescan_record(
+                    process, month_path, cycle_id, timeout_seconds, stop_requested, rescan_name,
+                )
                 if outcome is not None:
                     on_result(outcome)
         except OcrAbortedError:
@@ -95,7 +104,7 @@ class CycleRescanService:
             except RuntimeError as error:
                 raise RescanCleanupError(f"重扫 OCR 资源清理失败：{error}") from error
 
-        return "重扫已停止。" if stop_requested.is_set() else "重扫已完成。"
+        return f"{rescan_name}已停止。" if stop_requested.is_set() else f"{rescan_name}已完成。"
 
     async def _rescan_record(
         self,
@@ -104,6 +113,7 @@ class CycleRescanService:
         cycle_id: str,
         timeout_seconds: float,
         stop_requested: Event,
+        rescan_name: str,
     ) -> RescanOutcome | None:
         """处理一个候选周期，允许目录读取期间人工完成复核。"""
         current = await run_blocking_operation(self.records.get_record, cycle_id, month_path=month_path)
@@ -133,7 +143,7 @@ class CycleRescanService:
             current = await run_blocking_operation(self.records.get_record, cycle_id, month_path=month_path)
             if not _is_pending_rescan(current["record"]):
                 return "skipped"
-            logger.warning("重扫读取证据失败 cycle_id=%s，原因：%s", cycle_id, error)
+            logger.warning("%s读取证据失败 cycle_id=%s，原因：%s", rescan_name, cycle_id, error)
             return "failed"
 
         if stop_requested.is_set():

@@ -1,5 +1,6 @@
-"""向异常事件页面提供结构化查询结果和处理状态。"""
+"""记录系统异常并提供异常查询与处理状态。"""
 
+import logging
 import time as system_time
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta, timezone
@@ -7,14 +8,18 @@ from pathlib import Path
 
 from src.database import Database
 from src.enums import AbnormalHandlingStatus
-from src.exceptions import NotFoundError, ValidationError
-from src.logging_config import get_runtime_log_directory
+from src.exceptions import NotFoundError, OcrProcessError, ValidationError
+from src.logging_config import format_exception_traceback, get_runtime_log_directory
 from src.repo.abnormal_event_repo import AbnormalEventRepo
+from src.repo.sqlite_config import DATABASE_WRITE_LOCK
 from src.service.event_log_context import read_event_log_context
 
 
+logger = logging.getLogger(__name__)
+
+
 class AbnormalEventService:
-    """向异常事件页面提供原始记录和人工处理标记。"""
+    """写入系统异常并提供原始记录和人工处理标记。"""
 
     def __init__(
         self,
@@ -36,6 +41,28 @@ class AbnormalEventService:
         self.abnormal_event_repo = abnormal_event_repo
         self.database_provider = database_provider
         self.log_directory = log_directory or get_runtime_log_directory()
+
+    def record_system_failure(self, reason: str, error: Exception) -> int:
+        """记录无所属机台和周期的异常，交由仓储合并同原因的待处理记录。
+
+        Args:
+            reason: 可用于合并重复异常的固定原因。
+            error: 批次中止时捕获的异常。
+
+        Returns:
+            已写入或合并的异常事件编号。
+        """
+        occurred_at = system_time.time()
+        detail = str(error) or type(error).__name__
+        traceback_text = error.traceback_text if isinstance(error, OcrProcessError) else None
+        if traceback_text is None:
+            traceback_text = format_exception_traceback(error)
+        with DATABASE_WRITE_LOCK:
+            event_id = self.abnormal_event_repo.insert(
+                occurred_at, None, None, reason, detail=detail, traceback_text=traceback_text,
+            )
+        logger.info("系统异常已记录 abnormal_event_id=%s，原因：%s", event_id, reason)
+        return event_id
 
     def list_machine_ids(self) -> dict[str, list[str]]:
         """读取异常事件关联的机器编号。

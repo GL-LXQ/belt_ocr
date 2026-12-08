@@ -267,7 +267,7 @@ class AbnormalEventRepo:
     def insert(
         self,
         create_time: float,
-        machine_id: str,
+        machine_id: str | None,
         cycle_id: str | None,
         reason: str,
         *,
@@ -284,7 +284,7 @@ class AbnormalEventRepo:
 
         Args:
             create_time: 业务确认异常的时间，Unix 时间戳。
-            machine_id: 所属机器编号。
+            machine_id: 所属机器编号，系统级异常可为空。
             cycle_id: 所属周期编号，没有周期时为空。
             reason: 主要异常原因。
             event_type: 原始运行事件类型，没有对应事件时为空。

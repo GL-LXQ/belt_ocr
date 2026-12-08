@@ -30,7 +30,7 @@ if str(PROJECT_DIRECTORY) not in sys.path:
 
 import uvicorn
 
-from src.api.app import create_app
+from src.api.app import create_app, shutdown_runtime
 from src.config_util import read_log_level
 from src.logging_config import configure_runtime_logging, get_runtime_log_directory, report_log_io_error
 
@@ -49,7 +49,7 @@ class DesktopServer(uvicorn.Server):
         """
         application = self.config.app
         if hasattr(application.state, "runtime_host"):
-            await application.state.runtime_host.shutdown()
+            await shutdown_runtime(application)
         await super().shutdown(sockets)
 
 
@@ -212,7 +212,7 @@ async def serve_backend(options: dict, desktop: bool, output) -> int:
         try:
             completed, _ = await asyncio.wait({server_task, shutdown_waiter}, return_when=asyncio.FIRST_COMPLETED)
             if shutdown_waiter in completed:
-                await application.state.runtime_host.shutdown()
+                await shutdown_runtime(application)
                 server.should_exit = True
             await server_task
         finally:

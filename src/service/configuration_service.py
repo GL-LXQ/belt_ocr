@@ -17,6 +17,7 @@ from pydantic import ValidationError as PydanticValidationError
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError as RoundTripYamlError
 from ruamel.yaml.representer import SafeRepresenter
+from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
 from src.ocr_pipeline.config import DiagnosticsConfig, OCRConfig
 from src.camera.hikrobot_sdk import MVS_BINDING_RELATIVE_PATH
@@ -26,6 +27,7 @@ from src.config_util import (
     CONFIGURATION_SECTIONS,
     DisplacementFilterConfig,
     FREQUENCY_ROI_FIELDS,
+    ScheduledRescanConfig,
     prepare_configuration_settings,
     validate_default_frequency_region,
     validate_modbus_port,
@@ -46,6 +48,8 @@ EDITABLE_SECTIONS = {
     "mvs_development_directory": "camera",
     "diagnostics.enabled": "diagnostics",
     "diagnostics.max_cycles": "diagnostics",
+    "scheduled_rescan.enabled": "scheduled_rescan",
+    "scheduled_rescan.time": "scheduled_rescan",
     "camera_exposure_time_us": "camera",
     "camera_gain": "camera",
     "camera_line_selector": "camera",
@@ -156,7 +160,7 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
         settings: 公共运行参数。
 
     Returns:
-        页面配置副本，诊断字段使用 diagnostics.enabled 键。
+        页面配置副本，独立段落使用点号键。
     """
     # 频率模式只在 YAML 中设置，不加入页面的只读参数。
     settings = deepcopy(settings)
@@ -210,6 +214,14 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
             key = f"{section_name}.{name}"
             if key in EDITABLE_SECTIONS:
                 settings[key] = section.get(name, None if definition.is_required() else definition.default)
+
+    # 损坏的定时配置用停用默认值展示，便于从页面重新保存合法值。
+    try:
+        schedule = ScheduledRescanConfig.model_validate(document.get("scheduled_rescan", {}))
+    except PydanticValidationError:
+        schedule = ScheduledRescanConfig()
+    for name, value in schedule.model_dump().items():
+        settings[f"scheduled_rescan.{name}"] = value
 
     # 读取日志级别，并将合法级别名统一为大写展示。
     logging_section = document.get("logging") or {}
@@ -336,7 +348,7 @@ class ConfigurationService:
 
         # 逐项检查输入类型，整数参数不接受布尔值或小数。
         for name, section_name in EDITABLE_SECTIONS.items():
-            if name not in draft:
+            if name not in draft or section_name == "scheduled_rescan":
                 continue
             value = draft[name]
             if name in INTEGER_FIELDS and type(value) is not int:
@@ -417,6 +429,31 @@ class ConfigurationService:
             )
             document[target_section] = deepcopy(document.get(target_section) or {})
             document[target_section][name] = deepcopy(value)
+
+        # 独立校验定时段，完整草稿可修复现场文件中的错误结构和值。
+        schedule_draft = {
+            name: draft[key] for name in ScheduledRescanConfig.model_fields
+            if (key := f"scheduled_rescan.{name}") in draft
+        }
+        if schedule_draft:
+            original_section = document.get("scheduled_rescan", {})
+            try:
+                original_schedule = ScheduledRescanConfig.model_validate(original_section)
+            except PydanticValidationError:
+                original_schedule = None
+                original_section = {}
+
+            updated_section = original_section | schedule_draft
+            try:
+                updated_schedule = ScheduledRescanConfig.model_validate(updated_section)
+            except PydanticValidationError as error:
+                field_name = error.errors()[0]["loc"][0]
+                message = "每日执行时间须为 00:00～23:59 的 HH:MM 格式。"
+                if field_name == "enabled":
+                    message = "定时离线重扫开关必须是布尔值。"
+                raise ValidationError(message, field=f"scheduled_rescan.{field_name}") from error
+            if updated_schedule != original_schedule:
+                document["scheduled_rescan"] = updated_section
 
         # 校验系统页面允许编辑的诊断和 OCR 段落。
         section_models = (("diagnostics", DiagnosticsConfig), ("ocr", OCRConfig))
@@ -573,6 +610,15 @@ class ConfigurationService:
                 merge_commented_configuration_values(
                     self.document, document, commented_document
                 )
+
+                # 新写入的时刻保留双引号，避免 YAML 1.1 读回为六十进制整数。
+                original_schedule = self.document.get("scheduled_rescan")
+                saved_schedule = document.get("scheduled_rescan")
+                if isinstance(saved_schedule, dict) and "time" in saved_schedule:
+                    scheduled_time = saved_schedule["time"]
+                    if not isinstance(original_schedule, dict) or scheduled_time != original_schedule.get("time"):
+                        commented_document["scheduled_rescan"]["time"] = DoubleQuotedScalarString(scheduled_time)
+
                 # 将带注释的配置树输出为待保存内容。
                 content_buffer = StringIO()
                 yaml_formatter.dump(commented_document, content_buffer)

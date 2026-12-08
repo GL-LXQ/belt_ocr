@@ -435,7 +435,10 @@ onBeforeUnmount(() => {
           </div>
         </header>
         <h1 v-else-if="fullViewportLayout" class="sr-only">{{ route.meta.title }}</h1>
-        <RuntimeAlertBanner v-if="ready && !overviewLayout" />
+        <RuntimeAlertBanner
+          v-if="ready && !overviewLayout"
+          :show-rescan-alert="route.path !== '/history'"
+        />
         <section
           v-if="!ready"
           class="startup-panel panel"

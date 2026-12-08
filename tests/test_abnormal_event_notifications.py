@@ -13,10 +13,12 @@ from src.api.models import RuntimeSnapshot
 from src.config_util import AppConfig
 from src.database import Database, initialize_database_schema
 from src.enums import AbnormalHandlingStatus
+from src.exceptions import OcrProcessError
 from src.repo.abnormal_event_repo import AbnormalEventRepo
 from src.repo.cycle_record_repo import CycleRecordRepo
 from src.repo.machine_repo import MachineRepo
 from src.runtime.runtime_host import RuntimeHost
+from src.service import abnormal_event_service
 from src.service.abnormal_event_service import AbnormalEventService
 from src.service.configuration_service import ConfigurationService
 from src.service.cycle_record_service import CycleRecordService
@@ -52,7 +54,42 @@ def test_notification_reads_committed_insert_and_handling(tmp_path: Path) -> Non
     assert changes == [(event_id, "pending"), (None, "handled"), (None, "pending")]
 
 
-@pytest.mark.parametrize("operation", ["insert", "handling"])
+def test_system_failure_records_details_and_notifies_by_existing_merge_rule(tmp_path, monkeypatch):
+    repository = create_database(tmp_path).abnormal_event_repo
+    service = AbnormalEventService(repository)
+    changes = []
+    repository.notify_change = changes.append
+    report_times = iter([100.0, 200.0, 300.0])
+    monkeypatch.setattr(abnormal_event_service, "system_time", SimpleNamespace(time=lambda: next(report_times)))
+
+    def record_failure(error):
+        try:
+            raise error
+        except RuntimeError as failure:
+            return service.record_system_failure("定时重扫失败", failure)
+
+    event_id = record_failure(RuntimeError("月库不可读"))
+    first = repository.get_event(event_id)
+    assert "Traceback (most recent call last)" in first["traceback_text"]
+    assert "RuntimeError: 月库不可读" in first["traceback_text"]
+
+    worker_error = OcrProcessError("工作进程故障", traceback_text="worker.py：真实子进程堆栈")
+    assert record_failure(worker_error) == event_id
+    events = service.list_events(system_only=True)["events"]
+    assert [event["abnormal_event_id"] for event in events] == [event_id]
+    event = repository.get_event(event_id)
+    assert (event["machine_id"], event["cycle_id"], event["event_type"]) == (None, None, None)
+    assert event["occurrence_count"] == 2 and event["detail"] == "工作进程故障"
+    assert event["traceback_text"] == worker_error.traceback_text
+
+    repository.set_handling_status(event_id, AbnormalHandlingStatus.HANDLED, 250)
+    recurrence = record_failure(RuntimeError("识别超时"))
+    assert recurrence > event_id
+    assert changes == [event_id, None, None, recurrence]
+    assert repository.get_event_page(after_event_id=event_id)["has_new_pending_events"]
+
+
+@pytest.mark.parametrize("operation", ["insert", "handling", "system_failure"])
 def test_failed_commit_does_not_notify(tmp_path: Path, monkeypatch, operation: str) -> None:
     database = create_database(tmp_path)
     event_id = database.save_abnormal_event("原异常")
@@ -73,6 +110,9 @@ def test_failed_commit_does_not_notify(tmp_path: Path, monkeypatch, operation: s
         with pytest.raises(sqlite3.OperationalError, match="模拟提交失败"):
             if operation == "insert":
                 database.save_abnormal_event("不应写入")
+            elif operation == "system_failure":
+                service = AbnormalEventService(database.abnormal_event_repo)
+                service.record_system_failure("定时重扫失败", RuntimeError("工作进程异常退出"))
             else:
                 database.set_abnormal_event_handling(event_id, AbnormalHandlingStatus.HANDLED, 10)
 

@@ -1,19 +1,32 @@
 """验证重扫任务的 HTTP 状态、设备互斥、停止与关窗顺序。"""
 
 import asyncio
+from datetime import datetime
+import sqlite3
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import httpx
 import pytest
 
-from src.api.app import create_app
-from src.exceptions import HardwareOwnershipError
+from src.api.app import create_app, shutdown_runtime
+from src.config_util import ScheduledRescanConfig
+from src.exceptions import HardwareOwnershipError, OcrProcessError
 from src.runtime import runtime_host
 from src.runtime.hardware_lock import HardwareOwnershipLock
 from src.service.cycle_rescan_service import RescanCleanupError
+
+
+@pytest.fixture
+def rescan_app(tmp_path):
+    (tmp_path / "config.yaml").write_text(
+        "application:\n  database_path: runtime.db\n  evidence_directory: evidence\n"
+        "camera:\n  mvs_development_directory: sdk\n",
+        encoding="utf-8",
+    )
+    return create_app(tmp_path, token="r" * 32)
 
 
 class RescanGate:
@@ -48,14 +61,9 @@ def isolated_lock(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_rescan_http_blocks_monitoring_configuration_and_camera_previews(tmp_path, isolated_lock):
-    (tmp_path / "config.yaml").write_text(
-        "application:\n  database_path: runtime.db\n  evidence_directory: evidence\n"
-        "camera:\n  mvs_development_directory: sdk\n",
-        encoding="utf-8",
-    )
+async def test_rescan_http_blocks_monitoring_configuration_and_camera_previews(rescan_app, isolated_lock):
     token = "r" * 32
-    app = create_app(tmp_path, token=token)
+    app = rescan_app
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50001))
     async with app.router.lifespan_context(app), httpx.AsyncClient(
         transport=transport, base_url="http://127.0.0.1/api/v1/", headers={"Authorization": f"Bearer {token}"},
@@ -186,5 +194,145 @@ async def test_shutdown_waits_for_rescan_cleanup_before_sse_exit(tmp_path, isola
         finally:
             host.retained_lock.release()
     else:
+        with isolated_lock():
+            pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", ["monitoring", "preview", "rescan", "cleanup", "command", "process"])
+async def test_scheduled_conflict_leaves_snapshot_untouched(tmp_path, isolated_lock, conflict):
+    host = runtime_host.RuntimeHost(tmp_path, lambda: {"machines": []})
+    host.rescan_message = "此前重扫的结果"
+    external_lock = isolated_lock()
+    if conflict == "monitoring":
+        host.status = "stopping"
+    if conflict == "preview":
+        host.camera_debug.preview = SimpleNamespace(stopped=Event())
+    if conflict == "rescan":
+        host.rescan_status = "running"
+    if conflict == "cleanup":
+        host.rescan_status = "cleanup_failed"
+    if conflict == "command":
+        await host.command_lock.acquire()
+    if conflict == "process":
+        external_lock.acquire()
+
+    before = host.snapshot()
+    service = SimpleNamespace(run=AsyncMock())
+    report = Mock()
+    try:
+        result = await host.start_rescan(service, scheduled_window=lambda: True, report_failure=report)
+        assert not result.success and result.message
+        assert host.snapshot() == before
+        service.run.assert_not_called()
+        report.assert_not_called()
+    finally:
+        external_lock.release()
+        if conflict == "command":
+            host.command_lock.release()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_window_is_checked_after_device_lock_acquisition(tmp_path, isolated_lock):
+    host = runtime_host.RuntimeHost(tmp_path, lambda: {"machines": []})
+    service = SimpleNamespace(run=AsyncMock())
+    window = Mock(side_effect=[True, False])
+    before = host.snapshot()
+    assert not (await host.start_rescan(service, scheduled_window=window)).success
+    assert host.snapshot() == before
+    service.run.assert_not_called()
+    with isolated_lock():
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["timeout", "scan", "cleanup", "write_error", "evidence", "manual"])
+async def test_only_scheduled_batch_failures_create_system_events(rescan_app, isolated_lock, monkeypatch, caplog, case):
+    app = rescan_app
+    async with app.router.lifespan_context(app):
+        state = app.state
+        host = state.runtime_host
+        scheduler = state.rescan_scheduler
+        scheduler.clock = lambda: datetime(2026, 12, 8, 2)
+        entered = asyncio.Event()
+
+        async def run(stop_requested, *, on_started, on_result, scheduled=False):
+            assert scheduled is (case != "manual")
+            entered.set()
+            if case == "cleanup":
+                raise RescanCleanupError("OCR 子进程仍在运行")
+            if case == "evidence":
+                on_started(2)
+                on_result("failed")
+                on_result("unchanged")
+                return "定时重扫已完成。"
+            if case == "scan":
+                raise sqlite3.DatabaseError("月库损坏")
+            raise OcrProcessError("批次超时", timed_out=True)
+
+        state.cycle_rescan_service = SimpleNamespace(run=run)
+        errors = state.abnormal_event_service
+        if case == "write_error":
+            monkeypatch.setattr(errors, "record_system_failure", Mock(side_effect=sqlite3.OperationalError("锁定")))
+
+        if case == "manual":
+            assert (await host.start_rescan(state.cycle_rescan_service)).success
+        else:
+            scheduler.update_config(ScheduledRescanConfig(enabled=True))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await shutdown_runtime(app)
+            events = errors.list_events(system_only=True)["events"]
+            if case in {"timeout", "scan", "cleanup"}:
+                event, = events
+                assert event["machine_id"] is event["cycle_id"] is event["event_type"] is None
+                assert "定时重扫" in event["reason"]
+                assert host.snapshot()["abnormal_events_latest_id"] == event["abnormal_event_id"]
+                detail = errors.get_event(event["abnormal_event_id"])["event"]
+                assert detail["detail"] and "Traceback" in detail["traceback_text"]
+            else:
+                assert events == [] and host.snapshot()["abnormal_events_revision"] == 0
+
+            if case == "cleanup":
+                assert host.rescan_status == "cleanup_failed"
+                with pytest.raises(HardwareOwnershipError):
+                    isolated_lock().acquire()
+            else:
+                with isolated_lock():
+                    pass
+            if case == "write_error":
+                assert host.rescan_status == "failed" and "异常事件写入失败" in caplog.text
+            if case == "evidence":
+                assert host.rescan_status == "idle" and host.rescan_counts["failed"] == 1
+        finally:
+            if host.retained_lock is not None:
+                host.retained_lock.release()
+
+
+@pytest.mark.asyncio
+async def test_app_stops_scheduler_before_stopping_scheduled_worker(rescan_app, isolated_lock):
+    app = rescan_app
+    async with app.router.lifespan_context(app):
+        state = app.state
+        scheduler = state.rescan_scheduler
+        scheduler.clock = lambda: datetime(2026, 12, 8, 2)
+        started = asyncio.Event()
+
+        async def run(stop_requested, *, on_started, on_result, scheduled):
+            assert scheduled
+            on_started(1)
+            started.set()
+            while not stop_requested.is_set():
+                await asyncio.sleep(0.001)
+            assert scheduler.task is None
+            with pytest.raises(HardwareOwnershipError):
+                isolated_lock().acquire()
+            return "定时重扫已停止。"
+
+        state.cycle_rescan_service = SimpleNamespace(run=run)
+        scheduler.update_config(ScheduledRescanConfig(enabled=True))
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(shutdown_runtime(app), 2)
+        assert state.runtime_host.rescan_message == "定时重扫已停止。"
         with isolated_lock():
             pass

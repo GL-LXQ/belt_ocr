@@ -1,16 +1,21 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { connection, runtime, runtimeError } from '../composables/useRuntime'
+import { computed, inject } from 'vue'
+import { RouterLink, routerKey } from 'vue-router'
+import { connection, isRescanRunning, runtime, runtimeError } from '../composables/useRuntime'
+
+const router = inject(routerKey, null)
 
 const props = withDefaults(
   defineProps<{
     dark?: boolean
     showConnectionAlert?: boolean
+    showRescanAlert?: boolean
     extraNotices?: string[]
   }>(),
   {
     dark: false,
     showConnectionAlert: true,
+    showRescanAlert: true,
     extraNotices: () => [],
   },
 )
@@ -20,6 +25,7 @@ interface AlertItem {
   type: 'error' | 'warning' | 'info'
   role: 'alert' | 'status'
   text: string
+  historyLink?: boolean
 }
 
 // 统一汇总系统级告警与启用机台的运行警告，普通页和大屏全屏态共用同一口径。
@@ -34,6 +40,27 @@ const alerts = computed<AlertItem[]>(() => {
       role: 'alert',
       text: '资源释放失败，暂不可重新启动监测，请查看日志并完成资源清理。',
     })
+  }
+
+  const rescan = snapshot?.rescan
+  if (props.showRescanAlert && rescan) {
+    if (rescan.status === 'cleanup_failed') {
+      items.push({
+        key: 'rescan-cleanup-failed',
+        type: 'error',
+        role: 'alert',
+        text: '重扫资源清理失败，暂不可启动监测。请重启服务。',
+      })
+    } else if (isRescanRunning(rescan.status)) {
+      const progress = rescan.total ? ` 已处理 ${rescan.processed} / ${rescan.total} 条。` : ''
+      items.push({
+        key: 'rescan-progress',
+        type: 'info',
+        role: 'status',
+        text: `${rescan.message || '重扫进行中。'}${progress} 暂不可启动监测。`,
+        historyLink: true,
+      })
+    }
   }
 
   const requestError = runtimeError.value.trim()
@@ -122,6 +149,9 @@ const alerts = computed<AlertItem[]>(() => {
       >
         <i class="dark-alert-dot" aria-hidden="true" />
         <span class="dark-alert-text">{{ item.text }}</span>
+        <RouterLink v-if="item.historyLink && router" to="/history" class="rescan-history-link"
+          >前往历史记录</RouterLink
+        >
       </div>
     </template>
     <template v-else>
@@ -135,6 +165,9 @@ const alerts = computed<AlertItem[]>(() => {
         :data-alert-key="item.key"
       >
         <span>{{ item.text }}</span>
+        <RouterLink v-if="item.historyLink && router" to="/history" class="rescan-history-link"
+          >前往历史记录</RouterLink
+        >
       </ElAlert>
     </template>
   </div>
@@ -214,5 +247,14 @@ const alerts = computed<AlertItem[]>(() => {
 
 .dark-alert-text {
   overflow-wrap: anywhere;
+}
+
+.rescan-history-link {
+  margin-inline-start: 8px;
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  white-space: nowrap;
 }
 </style>

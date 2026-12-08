@@ -1,6 +1,7 @@
-"""验证手动重扫批次复用、错误隔离与停止回收。"""
+"""验证离线重扫批次复用、错误隔离与停止回收。"""
 
 import asyncio
+from datetime import timedelta
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -56,20 +57,29 @@ def create_candidate(configuration: Path, cycle_id: str) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_no_candidates_does_not_load_ocr(rescan):
+@pytest.mark.parametrize("scheduled", [False, True])
+async def test_no_candidates_does_not_load_ocr(rescan, scheduled):
     service, records, _, create_process, _ = rescan
     records.list_rescan_candidates.return_value = []
+    stopped = Event()
     started = Mock()
     settled = Mock()
 
-    assert "没有需要重扫" in await service.run(Event(), on_started=started, on_result=settled)
+    message = await service.run(stopped, on_started=started, on_result=settled, scheduled=scheduled)
+    if scheduled:
+        assert message == "定时重扫已完成，近 48 小时没有待重扫记录。"
+        records.list_rescan_candidates.assert_called_once_with(stopped, lookback=timedelta(hours=48))
+    else:
+        assert message == "近 30 天没有需要重扫的记录。"
+        records.list_rescan_candidates.assert_called_once_with(stopped)
     started.assert_called_once_with(0)
     create_process.assert_not_called()
     settled.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_one_child_reused_across_writes_and_unavailable_evidence(rescan):
+@pytest.mark.parametrize("scheduled, message", [(False, "重扫已完成。"), (True, "定时重扫已完成。")])
+async def test_one_child_reused_across_writes_and_unavailable_evidence(rescan, scheduled, message):
     service, records, process, create_process, configuration = rescan
     month = configuration / "2026-12.sqlite3"
     candidate_ids = ("saved", "broken", "tie", "manual")
@@ -90,7 +100,7 @@ async def test_one_child_reused_across_writes_and_unavailable_evidence(rescan):
     stopped = Event()
     started = Mock()
     outcomes = []
-    assert await service.run(stopped, on_started=started, on_result=outcomes.append) == "重扫已完成。"
+    assert await service.run(stopped, on_started=started, on_result=outcomes.append, scheduled=scheduled) == message
 
     started.assert_called_once_with(4)
     create_process.assert_called_once_with(configuration / "config.yaml", image_batch_size=2)
@@ -103,7 +113,8 @@ async def test_one_child_reused_across_writes_and_unavailable_evidence(rescan):
 
 
 @pytest.mark.asyncio
-async def test_stop_aborts_inflight_ocr_and_waits_for_cleanup_before_returning(rescan):
+@pytest.mark.parametrize("scheduled, message", [(False, "重扫已停止。"), (True, "定时重扫已停止。")])
+async def test_stop_aborts_inflight_ocr_and_waits_for_cleanup_before_returning(rescan, scheduled, message):
     service, records, process, _, configuration = rescan
     records.list_rescan_candidates.return_value = [(configuration / "2026-12.sqlite3", "inflight")]
     records.get_record.return_value = {"record": create_candidate(configuration, "inflight")}
@@ -128,7 +139,7 @@ async def test_stop_aborts_inflight_ocr_and_waits_for_cleanup_before_returning(r
     process.close_async.side_effect = close_process
     stopped = Event()
     settled = Mock()
-    task = asyncio.create_task(service.run(stopped, on_started=Mock(), on_result=settled))
+    task = asyncio.create_task(service.run(stopped, on_started=Mock(), on_result=settled, scheduled=scheduled))
     try:
         await asyncio.wait_for(request_started.wait(), 2)
         stopped.set()
@@ -139,7 +150,7 @@ async def test_stop_aborts_inflight_ocr_and_waits_for_cleanup_before_returning(r
         stopped.set()
         result = await asyncio.wait_for(task, 2)
 
-    assert result == "重扫已停止。"
+    assert result == message
     settled.assert_not_called()
     records.save_rescan_result.assert_not_called()
 

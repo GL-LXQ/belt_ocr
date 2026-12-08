@@ -12,16 +12,17 @@
 > 工控机管理多台皮带机，每机独立绑定海康工业相机、Modbus DI 启停通道和 Gates 508C 表屏 UVC 摄像头。
 > Modbus DI 去抖上升沿触发 `START` 分配 `cycle_id`，并行执行“海康硬裁抓拍 → 冷启动抽帧 → 实时初筛（无字/边缘/位移去重，满额、超时 5 秒或 `CLOSE` 停拍）→ 图像增强与独立 OCR 进程池（两阶段 DET/判向/REC/投票）”和“频率表屏采集”。
 > 现场结束且停拍、OCR、频率收尾后，先落盘证据原图，再按本地完成月份写入 SQLite 分库并由触发器同步 FTS5 索引；OCR 异常或缺少频率均标记待复核。
-> 桌面端提供三工位 3D 总览、跨月历史检索/人工复核/手动一键重扫、异常事件排查与双相机调试工作台。
+> 桌面端提供三工位 3D 总览、跨月历史检索、人工复核、手动及定时离线重扫、异常事件排查与双相机调试工作台。
 
 **核心流程与对应入口**：
 1. **周期启动与边拍边筛**：`src/runtime/system_runtime.py:listen_io` -> `src/runtime/machine_runtime.py:MachineRuntime.handle_machine_start`；海康抓拍与冷启动抽帧（`src/camera/hikrobot_sdk.py:prepare_capture_fps`、`src/camera/camera.py:CaptureTask.run_capture`）交单机初筛线程执行 Mono8 转换、无字/边缘初筛与相位位移去重（`src/frame_screening.py:FrameScreeningWorker._screen_frame` -> `src/text_recognizer.py:TextRecognizer._filter_frame_for_ocr` -> `src/ocr_pipeline/image_filters.py` / `displacement_filter.py`）。
 2. **两阶段 DET、判向、REC 与终选**：主力图优先入选、备用帧补齐名额，按采集顺序做白顶帽/去横线/双边滤波后送 OCR 进程池（`MachineRuntime.run_ocr_pipeline` -> `src/ocr_pipeline/image_preprocess.py` / `ocr_worker_pool.py`）；后端执行一检 DET、文字组判向（`group_orientation.py`）、裁边摆正补边（`second_detection_image.py`）、二检 DET、黑缝拆框（`second_detection_box_split.py`）、同行合框（`second_detection_box_merge.py`）、高宽比过滤与 REC（`ocr_engine.py` -> `backends/paddle_ocr_backend.py`）；`TextRecognizer.generate_final_text_and_images` 完成清洗、单图归列与全周期投票。
 3. **频率采集与结算**：`src/frequency_adapter.py` / `src/frequency_vision.py` 与 `MachineRuntime.begin_onsite_close` / `finish_frequency_tail`。`enabled` 校验 0～9 模板，跟踪基准、波浪与稳数，无新稳数时按需进短尾窗（默认 1200 ms）并在 `CLOSE` 补读；`capture_only` 仅保存表屏 ROI、`disabled` 跳过设备，两档均转缺频复核。
 4. **证据保存与周期落库**：`MachineRuntime.try_finalize_cycle_result` / `store_cycle_result` -> `src/evidence_storage.py` 先存皮带原图（JPG/BMP）与表屏图 `frequency/frequency.jpg`，再经 `DATABASE_WRITE_LOCK` 建/验当月库并幂等落库（`src/database.py:write_cycle_record` -> `src/repo/cycle_record_repo.py:ensure_month_database` / `insert_or_verify_record`）。
-5. **历史检索、人工复核与手动一键重扫**：
+5. **历史检索、人工复核与离线重扫**：
    - 历史与复核：`desktop/src/views/HistoryView.vue` + `composables/useRecords.ts` -> `src/api/cycle_record_routes.py`（`POST /records/{cycle_id}/review`、`PUT /records/{cycle_id}` 及 `/frequency`）-> `src/service/cycle_record_service.py` -> `src/repo/cycle_record_repo.py`（`get_record_page`、`_build_text_condition`）。状态统一为正常（`needs_review = 0`）、待复核（`needs_review = 1 AND reviewed_at IS NULL`）、已复核（`needs_review = 1 AND reviewed_at IS NOT NULL`）；人工复核提交后按留存清单清理未选原图，正常/已复核支持事后编辑。
    - 手动一键重扫：`POST /api/v1/rescan/start` & `/rescan/stop` -> `src/runtime/runtime_host.py:RuntimeHost` -> `src/service/cycle_rescan_service.py:CycleRescanService` -> `src/ocr_pipeline/rescan.py`。扫描近 30 天含 OCR 复核原因且 `reviewed_lines IS NULL` 的待复核周期，单 OCR 子进程按 `image_batch_size` 单遍全帧处理、每批限时 `ocr_result_timeout_ms`（末批含终选）；各方向独立执行 0°/180° 一检，淘汰无有效文字组或有效组左右贴边的整帧，其余进二检与 REC；周期级四级择优（合法 8 位 > 类别数 > 正式字票数 > 平均置信度），仅严格胜出且含合法 8 位时条件写 `reviewed_lines`（频率齐备同步写 `reviewed_at` 转已复核），保留采集原值、原复核原因与全部原图。
+   - 定时离线重扫经 `src/runtime/rescan_scheduler.py` 按本地时钟触发，共用宿主和重扫服务，候选按 UTC 向前取 48 小时。`scheduled_rescan` 默认关闭，时刻默认 `02:00`，配置保存后立即更新，磁盘字段无效时告警并停用。目标时刻已过的启动或改配直接排下次，运行中的计划仅在当日 5 分钟窗口尝试。进程内按目标日期和执行时刻防重，同日改设未来时刻仍可触发。时钟回拨使目标领先超过一天时，按校准后的本地时钟重排。占用冲突仅记 INFO，整批中止向主库写系统异常，沿用待处理合并和 SSE 通知。单条证据故障留在重扫进度。普通页与 3D 总览共享进度提示及历史跳转。
 6. **异常事件、三工位总览与相机调试**：
    - 异常事件：`src/repo/abnormal_event_repo.py` -> `src/api/abnormal_event_routes.py` -> `desktop/src/views/AbnormalView.vue`。
    - 三工位总览：`GET /api/v1/overview`（`CycleRecordService.get_overview_summary` -> `CycleRecordRepo.read_overview_records`，按数字 ID 升序取前三台未删除机台）-> `desktop/src/composables/useOverviewFeed.ts`（`/state` + `/events` SSE）-> `OverviewView.vue` / `overviewTwinEngine.ts` / `lib/workshop/`。
@@ -58,7 +59,7 @@
 - **DET 筛选、判向与离线贴边口径**：初步组最小宽高保持 `10×30 px`；调低 `second_det_max_height_width_ratio` 须核对瘦窄短码 `11`。在线判向以首尾唯一最宽组投票（优先三组图，其次宽度比 ≥1.5 的两组图）。离线重扫贴边仅校验已过宽高筛选且扩边前的有效组边界（`edge_width = max(4, round(width * 0.03))`，`width` 为增强图宽），任一组碰边整帧跳过，不影响在线判向与零框兜底。
 - **二检后处理顺序与黑缝拆框红线**：严格按「黑缝上下拆框 → 左右碎框合并 → 高宽比过滤」执行，禁将合框提前。拆框须保持 `≥ 3 px` 连续暗排、斜框顶点逆变换后限在原框外接矩形与画幅交集内防邻行串入 REC、切不开安全退回原框。
 - **坚持 2D 连通域初筛，禁改 1D 梯度投影**：2D 高斯背景差 + 连通域几何（`宽 ≤ 1.3 × 高`）抗斜向反光；1D 列投影已在 `clean/` 证伪。
-- **互斥、设备锁与关窗清理**：监测、手动重扫、配置写入及双相机预览共用 `RuntimeHost.command_lock` 与跨进程 `HardwareOwnershipLock` 互斥；MVS `Initialize/Finalize` 为进程级全局操作，监测或重扫活跃/清理失败期间禁止海康调试与预览；排空先中止 OCR 再释放资源，清理失败置 `cleanup_failed` 并保留设备锁；关窗等待现场收尾、落库及重扫子进程退出后再结束 SSE。
+- **互斥、设备锁与关窗清理**：监测、离线重扫、配置写入及双相机预览共用 `RuntimeHost.command_lock` 与跨进程 `HardwareOwnershipLock` 互斥；MVS `Initialize/Finalize` 为进程级全局操作，监测或重扫活跃/清理失败期间禁止海康调试与预览；排空先中止 OCR 再释放资源，清理失败置 `cleanup_failed` 并保留设备锁。关窗先停定时入口，再等待现场收尾、落库及重扫子进程退出，最后结束 SSE。
 - **位移条带强校验与单机参数原子写入**：强校验 `roi_height >= 32`、`roi_y <= motion_roi_top < motion_roi_bottom <= roi_y + roi_height`、`bottom - top >= 32`，禁静默截断；硬件 ROI、条带及经读回校验的固定帧率须同事务写入机台。
 - **备用字失效与人工复核基线**：`reviewed_lines` 为 `NULL` 时备用字有效；人工改字、清空（`'[]'`）及重扫写 `reviewed_lines` 均令原备用字退出检索；仅补频须省略 `reviewed_items` 保留已有 `reviewed_lines`，人工提交校验读取基线防覆盖重扫写回。手动清理证据图仅处理 `evidence_cleanup_pending = 1` 的记录。
 - **历史查询统一包含匹配，禁恢复模糊/精确切换**：`_build_text_condition` 须保留三条索引路径（`8/3/2` 输满等值、≥3 字 FTS5 `trigram` + `instr`、1～2 字 `instr`）；勾选「包含备用字」仅正式字未满足项标 `备用字命中`。

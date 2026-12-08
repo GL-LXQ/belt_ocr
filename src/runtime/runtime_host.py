@@ -102,9 +102,11 @@ class RuntimeHost:
 
         # 独立保存重扫任务状态，监测快照仍沿用原有状态机。
         self.rescan_task: asyncio.Task | None = None
+        self.rescan_reports: set[asyncio.Task] = set()
         self.rescan_stop_requested = threading.Event()
         self.rescan_status = "idle"
         self.rescan_message = ""
+        self.rescan_label = "重扫"
         self.rescan_total = 0
         self.rescan_counts: dict[RescanOutcome, int] = dict.fromkeys(
             ("updated", "unchanged", "skipped", "failed"), 0,
@@ -466,16 +468,29 @@ class RuntimeHost:
                 self.publish_snapshot()
             return Result.ok(self.snapshot())
 
-    async def start_rescan(self, service: CycleRescanService) -> Result:
+    async def start_rescan(
+        self,
+        service: CycleRescanService,
+        *,
+        scheduled_window: Callable[[], bool] | None = None,
+        report_failure: Callable[[str, Exception], int] | None = None,
+    ) -> Result:
         """登记一批重扫任务，并在启动和清理期间保护设备。
 
         Args:
             service: 与历史页共用周期记录服务的重扫业务入口。
+            scheduled_window: 定时触发时检查当前计划仍可启动，手动重扫省略。
+            report_failure: 定时批次失败时保存系统异常的同步入口。
 
         Returns:
             当前完整快照及命令是否受理。
         """
+        if scheduled_window is not None and self.command_lock.locked():
+            return Result.error("设备命令正在执行。")
+
         async with self.command_lock:
+            if scheduled_window is not None and not scheduled_window():
+                return Result.error("已离开计划触发窗口。")
             conflict = self.get_device_conflict("监测未完全停止或服务正在退出，无法重扫。")
             if conflict:
                 return Result.error(conflict, self.snapshot())
@@ -485,16 +500,57 @@ class RuntimeHost:
                 return Result.error(str(error), self.snapshot())
             previews = (self.camera_debug.preview, self.belt_camera_debug.preview)
             if any(preview is not None and not preview.stopped.is_set() for preview in previews):
-                return Result.error("相机调试预览正在占用设备，请关闭预览后重扫。", self.snapshot())
+                return Result.error(
+                    "相机调试预览正在占用设备，请关闭预览后重扫。", self.snapshot(),
+                )
+
+            # 定时冲突不发布状态，先取得跨进程设备锁再登记任务。
+            ownership = None
+            startup_failure = None
+            if scheduled_window is not None:
+                ownership = HardwareOwnershipLock()
+                try:
+                    await run_blocking_operation(ownership.acquire)
+                except HardwareOwnershipError as error:
+                    return Result.error(str(error))
+                except OSError as error:
+                    startup_failure = error
+                except asyncio.CancelledError:
+                    self._release_unstarted_rescan(ownership, report_failure)
+                    raise
+                if not scheduled_window():
+                    self._release_unstarted_rescan(ownership, report_failure)
+                    return Result.error("已离开计划触发窗口。")
 
             self.rescan_stop_requested.clear()
             self.rescan_status = "starting"
-            self.rescan_message = "正在扫描待复核记录。"
+            self.rescan_label = "定时重扫" if scheduled_window is not None else "重扫"
+            self.rescan_message = (
+                "定时重扫正在扫描近 48 小时的待复核记录。"
+                if scheduled_window is not None else "正在扫描待复核记录。"
+            )
             self.rescan_total = 0
             self.rescan_counts = dict.fromkeys(self.rescan_counts, 0)
-            self.rescan_task = asyncio.create_task(self._run_rescan(service), name="beltvision-rescan")
+            self.rescan_task = asyncio.create_task(
+                self._run_rescan(service, ownership, report_failure, startup_failure), name="beltvision-rescan",
+            )
             self.publish_snapshot()
             return Result.ok(self.snapshot())
+
+    def _release_unstarted_rescan(
+        self, ownership: HardwareOwnershipLock, report_failure: Callable[[str, Exception], int] | None,
+    ) -> None:
+        """撤销定时重扫预留，释放失败时保留设备锁并发布告警。"""
+        try:
+            ownership.release()
+        except OSError as error:
+            self.retained_lock = ownership
+            self.rescan_status = "cleanup_failed"
+            self.rescan_message = "定时重扫设备锁释放失败，请重启服务后再操作。"
+            self.publish_snapshot()
+            logger.exception("定时重扫设备锁释放失败")
+            if report_failure is not None:
+                self._queue_rescan_failure(report_failure, "定时重扫资源清理失败", error)
 
     async def stop_rescan(self) -> Result:
         """请求中止重扫，资源释放前保持占用。
@@ -506,21 +562,31 @@ class RuntimeHost:
             if self.rescan_status in {"starting", "running"}:
                 self.rescan_stop_requested.set()
                 self.rescan_status = "stopping"
-                self.rescan_message = "正在停止重扫并释放 OCR 资源。"
+                self.rescan_message = f"正在停止{self.rescan_label}并释放 OCR 资源。"
                 self.publish_snapshot()
             return Result.ok(self.snapshot())
 
-    async def _run_rescan(self, service: CycleRescanService) -> None:
+    async def _run_rescan(
+        self,
+        service: CycleRescanService,
+        ownership: HardwareOwnershipLock | None,
+        report_failure: Callable[[str, Exception], int] | None,
+        startup_failure: OSError | None,
+    ) -> None:
         """持有跨进程设备锁，直到重扫服务确认 OCR 已退出。"""
-        ownership = HardwareOwnershipLock()
+        scheduled = ownership is not None
+        ownership = ownership or HardwareOwnershipLock()
+        label = self.rescan_label
         status = "idle"
-        message = "重扫已停止。"
+        message = f"{label}已停止。"
+        failure = None
+        run_options = {"scheduled": True} if scheduled else {}
 
         def report_started(total: int) -> None:
             self.rescan_total = total
             if total and self.rescan_status == "starting":
                 self.rescan_status = "running"
-                self.rescan_message = "正在重扫待复核记录。"
+                self.rescan_message = f"正在{label}待复核记录。"
             self.publish_snapshot()
 
         def report_result(outcome: RescanOutcome) -> None:
@@ -530,15 +596,19 @@ class RuntimeHost:
             self.publish_snapshot()
 
         try:
+            if startup_failure is not None:
+                raise startup_failure
             if self.rescan_stop_requested.is_set():
                 return
-            await run_blocking_operation(ownership.acquire)
+            if not scheduled:
+                await run_blocking_operation(ownership.acquire)
             if self.rescan_stop_requested.is_set():
                 return
+            logger.info("%s开始扫描待复核记录", "定时重扫" if scheduled else "手动重扫")
             result = await service.run(
-                self.rescan_stop_requested, on_started=report_started, on_result=report_result,
+                self.rescan_stop_requested, on_started=report_started, on_result=report_result, **run_options,
             )
-            message = result or ("重扫已停止。" if self.rescan_stop_requested.is_set() else "重扫完成。")
+            message = result or (f"{label}已停止。" if self.rescan_stop_requested.is_set() else f"{label}完成。")
         except HardwareOwnershipError as error:
             status = "failed"
             message = str(error)
@@ -546,11 +616,15 @@ class RuntimeHost:
             self.retained_lock = ownership
             status = "cleanup_failed"
             message = f"{summarize_failure(error)}，请重启服务后再操作。"
-            logger.exception("重扫 OCR 资源清理失败")
+            if scheduled:
+                message = f"定时重扫清理失败，请重启服务后再操作。{summarize_failure(error)}"
+            failure = error
+            logger.exception("%s OCR 资源清理失败", label)
         except Exception as error:
             status = "failed"
-            message = f"重扫失败：{summarize_failure(error)}"
-            logger.exception("重扫任务失败")
+            message = f"{label}失败：{summarize_failure(error)}"
+            failure = error
+            logger.exception("%s任务失败", label)
         finally:
             if status != "cleanup_failed":
                 try:
@@ -558,13 +632,42 @@ class RuntimeHost:
                 except OSError as error:
                     self.retained_lock = ownership
                     status = "cleanup_failed"
-                    message = f"重扫设备锁释放失败，请重启服务后再操作：{summarize_failure(error)}"
-                    logger.exception("重扫设备锁释放失败")
+                    message = f"{label}设备锁释放失败，请重启服务后再操作：{summarize_failure(error)}"
+                    failure = error
+                    logger.exception("%s设备锁释放失败", label)
 
             self.rescan_status = status
             self.rescan_message = message
             self.rescan_task = None
             self.publish_snapshot()
+            if scheduled and status == "idle":
+                logger.info("%s", message)
+
+            # 异常落库独立于设备所有权，完成状态发布后再写主库。
+            if scheduled and failure is not None and report_failure is not None:
+                reason = "定时重扫失败"
+                if status == "cleanup_failed":
+                    reason = "定时重扫资源清理失败"
+                elif isinstance(failure, OcrProcessError):
+                    reason = f"定时重扫：{summarize_failure(failure)}"
+                self._queue_rescan_failure(report_failure, reason, failure)
+
+    def _queue_rescan_failure(
+        self, report_failure: Callable[[str, Exception], int], reason: str, failure: Exception,
+    ) -> None:
+        """登记异常写入任务，关窗时等待已登记的写入。"""
+        report = asyncio.create_task(self._record_rescan_failure(report_failure, reason, failure))
+        self.rescan_reports.add(report)
+        report.add_done_callback(self.rescan_reports.discard)
+
+    async def _record_rescan_failure(
+        self, report_failure: Callable[[str, Exception], int], reason: str, failure: Exception,
+    ) -> None:
+        """在线程中保存定时重扫异常，独立记录写库故障。"""
+        try:
+            await run_blocking_operation(report_failure, reason, failure)
+        except (OSError, sqlite3.Error):
+            logger.exception("定时重扫异常事件写入失败：%s", reason)
 
     async def run_mutation(self, operation: Callable[[], Result]) -> Result:
         """在监测停止时保存机台或系统配置。
@@ -1209,6 +1312,8 @@ class RuntimeHost:
                     continue
         if monitoring_task is not None:
             self.recover_cancelled_start(monitoring_task)
+        if self.rescan_reports:
+            await asyncio.gather(*self.rescan_reports)
 
         # 向全部订阅客户端发送连接结束标记。
         for queue in self.clients:

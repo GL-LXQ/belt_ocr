@@ -1,12 +1,18 @@
 """读取 MVS 相机和周期业务配置。"""
 
 from dataclasses import dataclass, field
+import logging
 import math
 from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from src.enums import FrequencyMode
 from src.exceptions import ConfigurationValidationError
 from src.yaml_document import load_yaml_document
+
+
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_QUALIFIED_FRAME_COUNT = 24
@@ -725,6 +731,34 @@ def read_log_level(configuration_directory: Path) -> str | None:
     # 解析 YAML 文件并提取日志级别，格式错误直接终止启动。
     section_settings = load_yaml_document(configuration_path)
     return (section_settings.get("logging") or {}).get("log_level")
+
+
+class ScheduledRescanConfig(BaseModel):
+    """独立于在线监测配置的本地定时重扫计划。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: StrictBool = False
+    time: str = Field(default="02:00", strict=True, pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+
+
+def load_scheduled_rescan_config(configuration_directory: Path) -> ScheduledRescanConfig:
+    """读取定时重扫计划，字段非法时记录告警并停用调度。
+
+    Args:
+        configuration_directory: 包含 config.yaml 的配置目录。
+
+    Returns:
+        生效的独立调度配置，未配置或加载失败时使用停用默认值。
+    """
+    try:
+        document = load_yaml_document(configuration_directory / "config.yaml")
+        return ScheduledRescanConfig.model_validate(document.get("scheduled_rescan", {}))
+    except FileNotFoundError:
+        return ScheduledRescanConfig()
+    except (OSError, ValueError) as error:
+        logger.warning("定时离线重扫配置无效，已停用定时调度。%s", error)
+        return ScheduledRescanConfig()
 
 
 def load_config(configuration_directory: Path) -> AppConfig:

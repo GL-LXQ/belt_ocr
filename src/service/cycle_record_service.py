@@ -681,17 +681,20 @@ class CycleRecordService:
             "record": record,
         }
 
-    def list_rescan_candidates(self, stop_requested: Event | None = None) -> list[tuple[Path, str]]:
-        """查找最近 30 天因 OCR 待复核且未保存过复核文字的周期。
+    def list_rescan_candidates(
+        self, stop_requested: Event | None = None, *, lookback: timedelta = timedelta(days=30),
+    ) -> list[tuple[Path, str]]:
+        """查找回看时段内因 OCR 待复核且未保存过复核文字的周期。
 
         Args:
             stop_requested: 扫描期间的任务停止信号。
+            lookback: 按实际经过时间计算的回看时长，手动重扫默认 30 天。
 
         Returns:
             按周期结束时间倒序排列的月库路径和周期编号。
         """
         end_time = datetime.now(timezone.utc)
-        start_time = end_time - timedelta(days=30)
+        start_time = end_time - lookback
         return [
             (month_path, cycle_id)
             for month_path, cycle_id, review_reason in self.cycle_record_repo.iter_rescan_candidates(

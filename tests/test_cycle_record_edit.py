@@ -19,6 +19,7 @@ from src.evidence_storage import FREQUENCY_IMAGE_PATH
 from src.exceptions import CommitIntegrityConflictError, HistoryReadError, MonthSchemaError
 from src.repo.cycle_record_repo import CycleRecord
 from src.repo.sqlite_config import DATABASE_WRITE_LOCK
+from src.service import cycle_record_service
 from src.service.cycle_record_service import CycleRecordService
 from src.service.evidence_service import EvidenceService
 
@@ -181,6 +182,35 @@ def test_rescan_candidates_filter_time_and_pending_ocr_reason(edit_api):
     assert [cycle_id for _, cycle_id in candidates] == ["screening", "direction", "blank", "serial"]
 
 
+def test_scheduled_rescan_candidates_use_exact_48_hour_window_across_months(edit_api, monkeypatch):
+    _, database = edit_api
+    service = CycleRecordService(database.cycle_record_repo)
+    end_time = datetime(2026, 12, 2, 1, tzinfo=timezone.utc)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return end_time.astimezone(tz)
+
+    monkeypatch.setattr(cycle_record_service, "datetime", FixedDatetime)
+    cases = {
+        "outside-start": end_time - timedelta(hours=48, microseconds=1),
+        "at-start": end_time - timedelta(hours=48),
+        "inside-window": end_time - timedelta(minutes=15),
+        "at-end": end_time,
+        "future": end_time + timedelta(minutes=1),
+    }
+    for cycle_id, finish_time in cases.items():
+        insert_cycle(database, cycle_id, pending=True, review_reason="缺少 8位", finish_time=finish_time.isoformat())
+
+    scheduled = service.list_rescan_candidates(lookback=timedelta(hours=48))
+    assert [cycle_id for _, cycle_id in scheduled] == ["inside-window", "at-start"]
+    assert len({month_path for month_path, _ in scheduled}) == 2
+    assert [cycle_id for _, cycle_id in service.list_rescan_candidates()] == [
+        "inside-window", "at-start", "outside-start",
+    ]
+
+
 @pytest.mark.parametrize("incompatible", [False, True])
 def test_rescan_scan_reports_specific_unreadable_month(edit_api, incompatible):
     _, database = edit_api
@@ -198,6 +228,8 @@ def test_rescan_scan_reports_specific_unreadable_month(edit_api, incompatible):
 
     with pytest.raises(MonthSchemaError if incompatible else HistoryReadError, match=month_path.stem):
         service.list_rescan_candidates()
+    with pytest.raises(MonthSchemaError if incompatible else HistoryReadError, match=month_path.stem):
+        service.list_rescan_candidates(lookback=timedelta(hours=48))
 
 
 def test_rescan_does_not_write_cancelled_or_manually_closed_cycle(edit_api):

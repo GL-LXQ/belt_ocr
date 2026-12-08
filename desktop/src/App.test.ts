@@ -1237,4 +1237,82 @@ describe('全站顶栏启停监测与统一告警条', () => {
       '一号机：后台处理积压，本次启动未采集，请暂停换带',
     )
   })
+
+  it.each(['/machines', '/overview'])(
+    '在 %s 展示定时重扫进度、历史入口与清理失败',
+    async (path) => {
+      const rescan = {
+        status: 'starting' as const,
+        total: 0,
+        processed: 0,
+        updated: 0,
+        unchanged: 0,
+        skipped: 0,
+        failed: 0,
+        message: '定时重扫正在扫描近 48 小时的待复核记录。',
+      }
+      snapshot = { ...snapshot, rescan }
+      const { wrapper, router } = await mountApp(path)
+      const notice = '[data-alert-key="rescan-progress"]'
+      const cleanupAlert = '[data-alert-key="rescan-cleanup-failed"]'
+      const startButton = () => wrapper.get('.monitoring-action-btn')
+      expect(wrapper.get(notice).text()).toContain(rescan.message)
+      expect(wrapper.get(notice).text()).toContain('暂不可启动监测')
+      expect(startButton().attributes('disabled')).toBeDefined()
+      expect(wrapper.get('.system-alert-stack').classes().includes('is-dark')).toBe(
+        path === '/overview',
+      )
+
+      const running = {
+        ...rescan,
+        status: 'running' as const,
+        total: 4,
+        processed: 2,
+        message: '定时重扫进行中。',
+      }
+      applySnapshot({ ...snapshot, sequence: 2, rescan: running }, false, 'sse')
+      await nextTick()
+      expect(wrapper.get(notice).attributes('role')).toBe('status')
+      expect(wrapper.get(notice).text()).toContain('2 / 4 条')
+      await wrapper.get(`${notice} a`).trigger('click')
+      await flushPromises()
+      expect(router.currentRoute.value.path).toBe('/history')
+      expect(wrapper.find(notice).exists()).toBe(false)
+      expect(wrapper.get('.history-rescan').text()).toContain('定时重扫进行中。')
+      expect(wrapper.get('.history-rescan button').text()).toBe('停止重扫')
+
+      await router.push(path)
+      await flushPromises()
+      applySnapshot(
+        { ...snapshot, sequence: 3, rescan: { ...running, status: 'stopping' } },
+        false,
+        'sse',
+      )
+      await nextTick()
+      expect(wrapper.find(notice).exists()).toBe(true)
+
+      applySnapshot(
+        { ...snapshot, sequence: 4, rescan: { ...running, status: 'failed' } },
+        false,
+        'sse',
+      )
+      await nextTick()
+      expect(wrapper.find(notice).exists()).toBe(false)
+      expect(wrapper.find(cleanupAlert).exists()).toBe(false)
+      expect(startButton().attributes('disabled')).toBeUndefined()
+
+      applySnapshot(
+        { ...snapshot, sequence: 5, rescan: { ...running, status: 'cleanup_failed' } },
+        false,
+        'sse',
+      )
+      await nextTick()
+      expect(startButton().attributes('disabled')).toBeDefined()
+      expect(wrapper.get(cleanupAlert).classes()).toContain(
+        path === '/overview' ? 'is-error' : 'el-alert--error',
+      )
+      expect(wrapper.get(cleanupAlert).attributes('role')).toBe('alert')
+      expect(wrapper.get(cleanupAlert).text()).toContain('请重启服务')
+    },
+  )
 })

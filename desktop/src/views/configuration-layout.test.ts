@@ -39,6 +39,8 @@ const settings: Configuration = {
   template_directory: './frequency_templates',
   'diagnostics.enabled': false,
   'diagnostics.max_cycles': 20,
+  'scheduled_rescan.enabled': false,
+  'scheduled_rescan.time': '02:00',
   ocr_result_timeout_ms: 5000,
   'ocr.final_text_min_confidence': 0.9,
   'ocr.worker_count': 3,
@@ -102,7 +104,7 @@ describe('系统配置分区布局', () => {
       '只读运行参数',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.el-form-item').length)).toEqual([
-      6, 7, 4, 13,
+      6, 9, 4, 13,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(
@@ -290,8 +292,50 @@ describe('系统配置分区布局', () => {
     expect(header.get('.el-tag').text()).toBe('有未保存的修改（1）')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(header.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
+    expect(header.get('[role="status"]').text()).toBe('配置已保存。')
     expect(header.get('.el-tag').text()).toBe('已保存')
+  })
+
+  it('在识别与周期设置定时重扫，关闭开关时依然可修正时间', async () => {
+    wrapper = mount(ConfigurationView, { attachTo: document.body })
+    await flushPromises()
+    const recognition = wrapper.get('[aria-label="识别与周期"]')
+    const toggle = recognition.get('[role="switch"][aria-label="定时离线重扫"]')
+    const time = recognition.get<HTMLInputElement>('[id="scheduled_rescan.time"]')
+    expect(recognition.text()).toContain('近 48 小时')
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    expect(time.element.value).toBe('02:00')
+    expect(time.element.disabled).toBe(false)
+
+    await time.setValue('')
+    vi.mocked(api).mockRejectedValueOnce(
+      new ApiError('时间必须使用 HH:MM 格式。', 400, 'scheduled_rescan.time'),
+    )
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(time.attributes('aria-invalid')).toBe('true')
+    expect(document.activeElement).toBe(time.element)
+    const [, rejected] = vi.mocked(api).mock.calls.at(-1)!
+    expect(JSON.parse(rejected!.body as string).settings).toMatchObject({
+      'scheduled_rescan.enabled': false,
+      'scheduled_rescan.time': '',
+    })
+
+    const schedule = { 'scheduled_rescan.enabled': true, 'scheduled_rescan.time': '23:59' }
+    await toggle.trigger('click')
+    await time.setValue('23:59')
+    vi.mocked(api).mockResolvedValueOnce({
+      settings: { ...settings, ...schedule },
+      revision: 'revision-2',
+      restart_required: false,
+    })
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const [, saved] = vi.mocked(api).mock.calls.at(-1)!
+    expect(JSON.parse(saved!.body as string).settings).toMatchObject(schedule)
+    expect(wrapper.get('[role="status"]').text()).toBe('配置已保存。')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    expect(time.element.value).toBe('23:59')
   })
 
   it('读取和保存全部频率字段，ROI 按数组提交并保留模板相对路径', async () => {

@@ -113,6 +113,11 @@ io:
 logging:
   log_level: DEBUG    # INFO（正式生产推荐）、DEBUG（开发排查）、WARNING、ERROR、CRITICAL
 
+# 定时离线重扫（按本地时间每天触发，扫描最近 48 小时的 OCR 待复核记录）
+scheduled_rescan:
+  enabled: false
+  time: "02:00"    # 24 小时制 HH:MM，请保留引号。
+
 roi:
   # 新建机器默认值与离线调试裁剪区域，已有机器不随此处变化。
   x: 0

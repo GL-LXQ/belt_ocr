@@ -109,13 +109,13 @@ describe('相机采集配置', () => {
     expect(formatControl.get<HTMLInputElement>('input[value="jpg"]').element.checked).toBe(true)
     expect(wrapper.get('.readonly-section').text()).not.toContain('evidence_image_format')
 
-    // 保存 BMP 草稿并显示下一次启动生效的反馈。
+    // 保存 BMP 草稿并显示成功反馈。
     await formatControl.get('input[value="bmp"]').setValue(true)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     const saveRequest = vi.mocked(api).mock.calls.find(([, options]) => options?.method === 'PUT')!
     expect(JSON.parse(saveRequest[1]!.body as string).settings.evidence_image_format).toBe('bmp')
-    expect(wrapper.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
+    expect(wrapper.get('[role="status"]').text()).toBe('配置已保存。')
 
     // 重新读取后保持已保存的 BMP 选项。
     await getButton('重新读取').trigger('click')
@@ -321,7 +321,7 @@ describe('相机采集配置', () => {
       capture_timeout_ms: 2500,
     })
     expect(savedConfiguration.revision).toBe('revision-1')
-    expect(wrapper.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
+    expect(wrapper.get('[role="status"]').text()).toBe('配置已保存。')
   })
 
   it.each([
@@ -502,7 +502,7 @@ describe('相机采集配置', () => {
       revision: 'revision-1',
     })
     expect(settings).toMatchObject(hidden)
-    expect(wrapper.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
+    expect(wrapper.get('[role="status"]').text()).toBe('配置已保存。')
     expect(wrapper.text()).toContain('已保存')
 
     // 重新读取后继续保留已保存的隐藏值。

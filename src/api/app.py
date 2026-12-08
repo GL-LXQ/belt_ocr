@@ -21,8 +21,10 @@ from src.config_util import (
     AppConfig,
     DEFAULT_FREQUENCY_EXPOSURE,
     DEFAULT_FREQUENCY_REGION,
+    ScheduledRescanConfig,
     load_default_motion_band,
     load_frequency_camera_defaults,
+    load_scheduled_rescan_config,
     read_configuration_settings,
 )
 from src.database import initialize_database_schema
@@ -30,6 +32,7 @@ from src.exceptions import AppError, ConfigurationValidationError
 from src.repo.abnormal_event_repo import AbnormalEventRepo
 from src.repo.machine_repo import MachineRepo
 from src.repo.cycle_record_repo import CycleRecordRepo
+from src.runtime.rescan_scheduler import RescanScheduler
 from src.runtime.runtime_host import RuntimeHost
 from src.service.gpu_memory_service import GpuMemoryPeakMonitor
 from src.result import Result
@@ -53,6 +56,12 @@ from src.api.security import DEFAULT_ORIGINS, LocalSessionMiddleware
 
 logger = logging.getLogger(__name__)
 EVIDENCE_CLEANUP_INTERVAL_SECONDS = 60 * 60
+
+
+async def shutdown_runtime(application: FastAPI) -> None:
+    """关闭定时入口，再停止在途任务与 SSE。"""
+    await application.state.rescan_scheduler.stop()
+    await application.state.runtime_host.shutdown()
 
 
 async def run_evidence_cleanup(service: CycleRecordService, stop_requested: Event) -> None:
@@ -145,14 +154,14 @@ def create_app(
         Returns:
             None  # 上下文结束后清理任务已结束、监测资源已释放
         """
-        def initialize_services() -> None:
+        def initialize_services() -> ScheduledRescanConfig:
             """初始化缺省仓储，并发布应用共享的业务服务。
 
             Args:
                 无外部参数，使用应用创建时注入的服务和配置目录。
 
             Returns:
-                共享服务已写入应用状态。
+                定时重扫启动配置，共享服务已写入应用状态。
             """
             # 默认服务读取配置，注入服务沿用其业务库。
             needs_database = machine_service is None or cycle_record_service is None or abnormal_event_service is None
@@ -205,9 +214,10 @@ def create_app(
             application.state.configuration_service = configuration_service or ConfigurationService(
                 configuration_directory,
             )
+            return load_scheduled_rescan_config(configuration_directory)
 
         # 在线程中初始化文件、数据库及共享业务服务。
-        await asyncio.to_thread(initialize_services)
+        rescan_config = await asyncio.to_thread(initialize_services)
 
         # 建立当前应用共用的运行宿主。
         shared_runtime_host = runtime_host or RuntimeHost(
@@ -231,11 +241,24 @@ def create_app(
         application.state.runtime_host = shared_runtime_host
         application.state.shutdown_requested = asyncio.Event()
 
+        async def trigger_rescan(in_window) -> None:
+            # 与手动重扫共用宿主，拒绝时只记录跳过原因。
+            result = await shared_runtime_host.start_rescan(
+                application.state.cycle_rescan_service,
+                scheduled_window=in_window,
+                report_failure=application.state.abnormal_event_service.record_system_failure,
+            )
+            if not result.success:
+                logger.info("跳过本次定时重扫：%s", result.message)
+
+        scheduler = RescanScheduler(trigger_rescan)
+        application.state.rescan_scheduler = scheduler
         cleanup_task = None
         stop_evidence_cleanup = Event()
         try:
             # 发布初始机器状态。
             await shared_runtime_host.refresh_machines()
+            scheduler.start(rescan_config)
 
             # 仅为应用自行创建的服务启动定时清理，保持测试注入隔离。
             if cycle_record_service is None:
@@ -246,6 +269,7 @@ def create_app(
             yield
         finally:
             try:
+                await scheduler.stop()
                 # 打断间隔等待；有正在清理的记录时等工作线程结束。
                 if cleanup_task is not None:
                     stop_evidence_cleanup.set()
