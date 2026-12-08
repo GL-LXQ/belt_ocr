@@ -1,7 +1,8 @@
 """验证重扫任务的 HTTP 状态、设备互斥、停止与关窗顺序。"""
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+import logging
 import sqlite3
 from threading import Event
 from types import SimpleNamespace
@@ -12,18 +13,23 @@ import httpx
 import pytest
 
 from src.api.app import create_app, shutdown_runtime
-from src.config_util import ScheduledRescanConfig
-from src.exceptions import HardwareOwnershipError, OcrProcessError
+from src.config_util import ScheduledRescanConfig, load_config
+from src.database import Database
+from src.exceptions import HardwareOwnershipError, OcrAbortedError, OcrProcessError
 from src.runtime import runtime_host
 from src.runtime.hardware_lock import HardwareOwnershipLock
+from src.service import cycle_rescan_service
 from src.service.cycle_rescan_service import RescanCleanupError
+from test_cycle_record_edit import insert_cycle
 
 
 @pytest.fixture
 def rescan_app(tmp_path):
     (tmp_path / "config.yaml").write_text(
         "application:\n  database_path: runtime.db\n  evidence_directory: evidence\n"
-        "camera:\n  mvs_development_directory: sdk\n",
+        "camera:\n  mvs_development_directory: sdk\n"
+        "roi: {x: 0, y: 0, w: 1280, h: 192}\n"
+        "scheduled_rescan: {enabled: false, start_time: '02:00', end_time: '06:00'}\n",
         encoding="utf-8",
     )
     return create_app(tmp_path, token="r" * 32)
@@ -58,6 +64,18 @@ def isolated_lock(tmp_path, monkeypatch):
 
     monkeypatch.setattr(runtime_host, "HardwareOwnershipLock", create_lock)
     return create_lock
+
+
+@pytest.fixture
+def cutoff_clock(monkeypatch):
+    monkeypatch.setattr(runtime_host, "RESCAN_CUTOFF_POLL_SECONDS", 0.005)
+    return SimpleNamespace(now=datetime(2026, 12, 8, 2), stop_at=datetime(2026, 12, 8, 6))
+
+
+def schedule_rescan(state, clock):
+    """通过真实调度入口启动测试使用的定时任务。"""
+    state.rescan_scheduler.clock = lambda: clock.now
+    state.rescan_scheduler.update_config(ScheduledRescanConfig(enabled=True, start_time="02:00", end_time="06:00"))
 
 
 @pytest.mark.asyncio
@@ -278,7 +296,7 @@ async def test_only_scheduled_batch_failures_create_system_events(rescan_app, is
         if case == "manual":
             assert (await host.start_rescan(state.cycle_rescan_service)).success
         else:
-            scheduler.update_config(ScheduledRescanConfig(enabled=True))
+            scheduler.update_config(ScheduledRescanConfig(enabled=True, start_time="02:00", end_time="06:00"))
         try:
             await asyncio.wait_for(entered.wait(), 2)
             await shutdown_runtime(app)
@@ -310,12 +328,15 @@ async def test_only_scheduled_batch_failures_create_system_events(rescan_app, is
 
 
 @pytest.mark.asyncio
-async def test_app_stops_scheduler_before_stopping_scheduled_worker(rescan_app, isolated_lock):
+async def test_app_stops_scheduler_before_stopping_scheduled_worker(rescan_app, isolated_lock, cutoff_clock):
     app = rescan_app
-    async with app.router.lifespan_context(app):
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50001))
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1/api/v1/",
+        headers={"Authorization": f"Bearer {app.state.session_token}"},
+    ) as client:
         state = app.state
         scheduler = state.rescan_scheduler
-        scheduler.clock = lambda: datetime(2026, 12, 8, 2)
         started = asyncio.Event()
 
         async def run(stop_requested, *, on_started, on_result, scheduled):
@@ -330,9 +351,150 @@ async def test_app_stops_scheduler_before_stopping_scheduled_worker(rescan_app, 
             return "定时重扫已停止。"
 
         state.cycle_rescan_service = SimpleNamespace(run=run)
-        scheduler.update_config(ScheduledRescanConfig(enabled=True))
+        schedule_rescan(state, cutoff_clock)
         await asyncio.wait_for(started.wait(), 2)
+        response = await client.post("shutdown")
+        assert response.status_code == 200 and state.shutdown_requested.is_set()
+        cutoff_clock.now = cutoff_clock.stop_at
+        await asyncio.sleep(runtime_host.RESCAN_CUTOFF_POLL_SECONDS * 3)
+        assert not state.runtime_host.rescan_stop_requested.is_set()
+
         await asyncio.wait_for(shutdown_runtime(app), 2)
         assert state.runtime_host.rescan_message == "定时重扫已停止。"
         with isolated_lock():
             pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["execution", "initialization", "timeout_during_stop", "cleanup_failed"])
+async def test_scheduled_cutoff_stops_inflight_ocr_and_keeps_saved_results(
+    rescan_app, isolated_lock, cutoff_clock, monkeypatch, caplog, case,
+):
+    app = rescan_app
+    async with app.router.lifespan_context(app):
+        state = app.state
+        host = state.runtime_host
+        database = Database(load_config(host.configuration_directory))
+        finish_time = datetime.now(timezone.utc) - timedelta(minutes=1)
+        saved = insert_cycle(
+            database, "saved", pending=True, review_reason="缺少 8位", finish_time=finish_time.isoformat(),
+        )
+        interrupted = insert_cycle(
+            database, "interrupted", pending=True, review_reason="缺少 8位",
+            finish_time=(finish_time - timedelta(seconds=1)).isoformat(),
+        )
+
+        inflight = asyncio.Event()
+        aborted = asyncio.Event()
+        closing = asyncio.Event()
+        release = asyncio.Event()
+        process = SimpleNamespace(initialize=Mock(), rescan_cycle=Mock(), request_abort=aborted.set)
+
+        async def run_operation(operation, *arguments):
+            if operation == process.initialize:
+                if case != "initialization":
+                    return None
+            else:
+                cycle_id = arguments[1]
+                if cycle_id == saved.cycle_id:
+                    return ("9876543B",)
+                assert cycle_id == interrupted.cycle_id
+            inflight.set()
+            await aborted.wait()
+            if case == "timeout_during_stop":
+                raise OcrProcessError("停止期间收到批次超时", timed_out=True)
+            raise OcrAbortedError("已请求结束批次")
+
+        async def close_async():
+            closing.set()
+            await release.wait()
+            if case == "cleanup_failed":
+                raise RuntimeError("OCR 子进程未退出")
+
+        process.run_operation = run_operation
+        process.close_async = close_async
+        monkeypatch.setattr(cycle_rescan_service, "OcrProcess", Mock(return_value=process))
+        caplog.set_level(logging.INFO, logger=runtime_host.__name__)
+        schedule_rescan(state, cutoff_clock)
+        try:
+            await asyncio.wait_for(inflight.wait(), 2)
+            task = host.rescan_task
+            cutoff_clock.now = cutoff_clock.stop_at
+            await asyncio.wait_for(closing.wait(), 2)
+            assert host.rescan_status == "stopping"
+            with pytest.raises(HardwareOwnershipError):
+                isolated_lock().acquire()
+        finally:
+            release.set()
+
+        await asyncio.wait_for(task, 2)
+        await asyncio.wait_for(shutdown_runtime(app), 2)
+        try:
+            saved_record = state.cycle_record_service.get_record(saved.cycle_id)["record"]
+            interrupted_record = state.cycle_record_service.get_record(interrupted.cycle_id)["record"]
+            if case == "initialization":
+                assert saved_record["reviewed_items"] is None
+            else:
+                assert saved_record["reviewed_items"] == [{"category": "8", "text": "9876543B"}]
+            assert interrupted_record["reviewed_lines"] is None
+            assert host.rescan_counts == {
+                "updated": int(case != "initialization"), "unchanged": 0, "skipped": 0, "failed": 0,
+            }
+            events = state.abnormal_event_service.list_events(system_only=True)["events"]
+            if case == "cleanup_failed":
+                assert host.rescan_status == "cleanup_failed"
+                assert [event["reason"] for event in events] == ["定时重扫资源清理失败"]
+                with pytest.raises(HardwareOwnershipError):
+                    isolated_lock().acquire()
+            else:
+                assert host.rescan_status == "idle"
+                assert host.rescan_message == "已到最晚停止时间，定时重扫已自动停止。"
+                assert host.rescan_message in caplog.text and events == []
+                with isolated_lock():
+                    pass
+        finally:
+            if host.retained_lock is not None:
+                host.retained_lock.release()
+
+
+@pytest.mark.asyncio
+async def test_manual_stop_before_cutoff_keeps_its_reason_and_new_manual_rescan_running(
+    rescan_app, isolated_lock, cutoff_clock,
+):
+    app = rescan_app
+    async with app.router.lifespan_context(app):
+        state = app.state
+        host = state.runtime_host
+        scheduled_gate = RescanGate()
+        manual = RescanGate()
+
+        async def run(stop_requested, *, on_started, on_result, scheduled=False):
+            gate = scheduled_gate if scheduled else manual
+            await gate.run(stop_requested, on_started=on_started, on_result=on_result)
+            return "定时重扫已停止。" if scheduled else "重扫已停止。"
+
+        state.cycle_rescan_service = SimpleNamespace(run=run)
+        schedule_rescan(state, cutoff_clock)
+        try:
+            await asyncio.wait_for(scheduled_gate.entered.wait(), 2)
+            task = host.rescan_task
+            await host.stop_rescan()
+            cutoff_clock.now = cutoff_clock.stop_at
+            await asyncio.sleep(runtime_host.RESCAN_CUTOFF_POLL_SECONDS * 3)
+            scheduled_gate.release.set()
+            await asyncio.wait_for(task, 2)
+            assert host.rescan_message == "定时重扫已停止。"
+
+            cutoff_clock.now = cutoff_clock.stop_at - timedelta(seconds=1)
+            assert (await host.start_rescan(state.cycle_rescan_service)).success
+            task = host.rescan_task
+            await asyncio.wait_for(manual.entered.wait(), 2)
+            cutoff_clock.now = cutoff_clock.stop_at
+            await asyncio.sleep(runtime_host.RESCAN_CUTOFF_POLL_SECONDS * 3)
+            assert not manual.stop_requested.is_set()
+            assert host.rescan_status == "running"
+        finally:
+            scheduled_gate.release.set()
+            manual.release.set()
+        await asyncio.wait_for(task, 2)
+        assert host.rescan_status == "idle" and host.rescan_message == "重扫已停止。"

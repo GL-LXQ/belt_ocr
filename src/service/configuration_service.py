@@ -25,6 +25,7 @@ from src.camera.hikrobot_sdk import MVS_BINDING_RELATIVE_PATH
 from src.config_util import (
     AppConfig,
     CONFIGURATION_SECTIONS,
+    DEFAULT_SCHEDULED_RESCAN_CONFIG,
     DisplacementFilterConfig,
     FREQUENCY_ROI_FIELDS,
     ScheduledRescanConfig,
@@ -49,7 +50,8 @@ EDITABLE_SECTIONS = {
     "diagnostics.enabled": "diagnostics",
     "diagnostics.max_cycles": "diagnostics",
     "scheduled_rescan.enabled": "scheduled_rescan",
-    "scheduled_rescan.time": "scheduled_rescan",
+    "scheduled_rescan.start_time": "scheduled_rescan",
+    "scheduled_rescan.end_time": "scheduled_rescan",
     "camera_exposure_time_us": "camera",
     "camera_gain": "camera",
     "camera_line_selector": "camera",
@@ -219,7 +221,7 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
     try:
         schedule = ScheduledRescanConfig.model_validate(document.get("scheduled_rescan", {}))
     except PydanticValidationError:
-        schedule = ScheduledRescanConfig()
+        schedule = DEFAULT_SCHEDULED_RESCAN_CONFIG
     for name, value in schedule.model_dump().items():
         settings[f"scheduled_rescan.{name}"] = value
 
@@ -447,10 +449,15 @@ class ConfigurationService:
             try:
                 updated_schedule = ScheduledRescanConfig.model_validate(updated_section)
             except PydanticValidationError as error:
-                field_name = error.errors()[0]["loc"][0]
-                message = "每日执行时间须为 00:00～23:59 的 HH:MM 格式。"
-                if field_name == "enabled":
+                detail = error.errors()[0]
+                field_name = detail["loc"][0]
+                if detail["type"] == "equal_rescan_times":
+                    message = detail["msg"]
+                elif field_name == "enabled":
                     message = "定时离线重扫开关必须是布尔值。"
+                else:
+                    label = "开始时间" if field_name == "start_time" else "最晚停止时间"
+                    message = f"{label}须为 00:00～23:59 的 HH:MM 格式。"
                 raise ValidationError(message, field=f"scheduled_rescan.{field_name}") from error
             if updated_schedule != original_schedule:
                 document["scheduled_rescan"] = updated_section
@@ -612,12 +619,20 @@ class ConfigurationService:
                 )
 
                 # 新写入的时刻保留双引号，避免 YAML 1.1 读回为六十进制整数。
-                original_schedule = self.document.get("scheduled_rescan")
+                original_schedule = self.document.get("scheduled_rescan", {})
                 saved_schedule = document.get("scheduled_rescan")
-                if isinstance(saved_schedule, dict) and "time" in saved_schedule:
-                    scheduled_time = saved_schedule["time"]
-                    if not isinstance(original_schedule, dict) or scheduled_time != original_schedule.get("time"):
-                        commented_document["scheduled_rescan"]["time"] = DoubleQuotedScalarString(scheduled_time)
+                if isinstance(saved_schedule, dict) and saved_schedule != original_schedule:
+                    commented_schedule = commented_document["scheduled_rescan"]
+                    for time_field in ("start_time", "end_time"):
+                        value = saved_schedule[time_field]
+                        if not isinstance(original_schedule, dict) or value != original_schedule.get(time_field):
+                            commented_schedule[time_field] = DoubleQuotedScalarString(value)
+
+                    # 旧版时间键由开始时间接替，保留原时间行的注释。
+                    if isinstance(original_schedule, dict) and "time" in original_schedule:
+                        comments = commented_schedule.ca.items
+                        if "time" in comments and "start_time" not in comments:
+                            comments["start_time"] = comments.pop("time")
 
                 # 将带注释的配置树输出为待保存内容。
                 content_buffer = StringIO()

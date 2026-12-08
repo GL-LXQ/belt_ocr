@@ -166,7 +166,9 @@ def create_configuration_router() -> APIRouter:
             if scheduler is not None:
                 settings = snapshot["settings"]
                 schedule = ScheduledRescanConfig.model_construct(
-                    enabled=settings["scheduled_rescan.enabled"], time=settings["scheduled_rescan.time"],
+                    enabled=settings["scheduled_rescan.enabled"],
+                    start_time=settings["scheduled_rescan.start_time"],
+                    end_time=settings["scheduled_rescan.end_time"],
                 )
                 loop.call_soon_threadsafe(scheduler.update_config, schedule)
 

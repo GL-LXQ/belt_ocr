@@ -185,8 +185,12 @@ const recognitionSection: ConfigSectionDefinition = {
     {
       title: '定时离线重扫',
       switchKey: 'scheduled_rescan.enabled',
-      description: '软件保持运行时，每天扫描近 48 小时内的 OCR 待复核记录。设备占用时跳过当天。',
-      fields: [{ key: 'scheduled_rescan.time', label: '每日执行时间', type: 'time' }],
+      description:
+        '软件保持运行时，到开始时间扫描近 48 小时的 OCR 待复核记录，设备占用时跳过。到最晚停止时间仍在重扫时自动停止。停止时间早于开始时间时按次日计算。',
+      fields: [
+        { key: 'scheduled_rescan.start_time', label: '开始时间', type: 'time' },
+        { key: 'scheduled_rescan.end_time', label: '最晚停止时间(次日)', type: 'time' },
+      ],
     },
   ],
 }
@@ -1001,6 +1005,7 @@ onActivated(() => {
                       <ElSwitch
                         :id="subsection.switchKey"
                         :model-value="draft[subsection.switchKey] === true"
+                        :disabled="subsection.switchKey === 'scheduled_rescan.enabled' && locked"
                         :aria-label="subsection.title"
                         :aria-invalid="fieldError === subsection.switchKey"
                         @update:model-value="updateSwitch(subsection.switchKey, $event)"
@@ -1028,8 +1033,24 @@ onActivated(() => {
                       :label="field.label"
                       :for="field.key"
                       :error="getFieldError(field.key)"
+                      :aria-invalid="
+                        field.type === 'time' && fieldError === field.key ? true : undefined
+                      "
                     >
+                      <ElTimePicker
+                        v-if="field.type === 'time'"
+                        :id="field.key"
+                        class="configuration-time-picker"
+                        :class="{ 'is-field-dirty': dirtyFieldKeys.has(field.key) }"
+                        :model-value="String(draft[field.key] ?? '')"
+                        format="HH:mm"
+                        value-format="HH:mm"
+                        :clearable="false"
+                        :disabled="locked || isFieldDisabled(field)"
+                        @update:model-value="updateField(field, String($event ?? ''))"
+                      />
                       <ElInput
+                        v-else
                         :key="isInvalidField(field.key) ? 'text' : field.type"
                         :id="field.key"
                         :class="{ 'is-field-dirty': dirtyFieldKeys.has(field.key) }"
@@ -1869,6 +1890,10 @@ onActivated(() => {
 
 .configuration-subsection :deep(.el-input__wrapper) {
   background-color: var(--mist-surface);
+}
+
+.configuration-subsection :deep(.configuration-time-picker) {
+  --el-date-editor-width: 100%;
 }
 
 .configuration-environment :deep(textarea) {

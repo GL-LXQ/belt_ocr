@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
+import { ElTimePicker } from 'element-plus'
 import { api, ApiError } from '../lib/api'
 import { runtime } from '../composables/useRuntime'
 import type { Configuration, Snapshot } from '../lib/types'
@@ -40,7 +41,8 @@ const settings: Configuration = {
   'diagnostics.enabled': false,
   'diagnostics.max_cycles': 20,
   'scheduled_rescan.enabled': false,
-  'scheduled_rescan.time': '02:00',
+  'scheduled_rescan.start_time': '02:00',
+  'scheduled_rescan.end_time': '06:00',
   ocr_result_timeout_ms: 5000,
   'ocr.final_text_min_confidence': 0.9,
   'ocr.worker_count': 3,
@@ -104,7 +106,7 @@ describe('系统配置分区布局', () => {
       '只读运行参数',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.el-form-item').length)).toEqual([
-      6, 9, 4, 13,
+      6, 10, 4, 13,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(
@@ -296,34 +298,58 @@ describe('系统配置分区布局', () => {
     expect(header.get('.el-tag').text()).toBe('已保存')
   })
 
-  it('在识别与周期设置定时重扫，关闭开关时依然可修正时间', async () => {
+  it('定时重扫开关关闭时可弹出中文时分面板、键盘编辑并保存起止时间', async () => {
     wrapper = mount(ConfigurationView, { attachTo: document.body })
     await flushPromises()
     const recognition = wrapper.get('[aria-label="识别与周期"]')
     const toggle = recognition.get('[role="switch"][aria-label="定时离线重扫"]')
-    const time = recognition.get<HTMLInputElement>('[id="scheduled_rescan.time"]')
+    const start = recognition.get<HTMLInputElement>('[id="scheduled_rescan.start_time"]')
+    const end = recognition.get<HTMLInputElement>('[id="scheduled_rescan.end_time"]')
     expect(recognition.text()).toContain('近 48 小时')
+    expect(recognition.text()).toContain('按次日计算')
     expect(toggle.attributes('aria-checked')).toBe('false')
-    expect(time.element.value).toBe('02:00')
-    expect(time.element.disabled).toBe(false)
+    expect(start.element.value).toBe('02:00')
+    expect(end.element.value).toBe('06:00')
+    expect(start.element.disabled || end.element.disabled).toBe(false)
+    const pickers = wrapper.findAllComponents(ElTimePicker)
+    expect(pickers.map((picker) => picker.props('id'))).toEqual([
+      'scheduled_rescan.start_time',
+      'scheduled_rescan.end_time',
+    ])
+    for (const picker of pickers) {
+      expect(picker.props()).toMatchObject({ format: 'HH:mm', valueFormat: 'HH:mm', clearable: false })
+    }
 
-    await time.setValue('')
-    vi.mocked(api).mockRejectedValueOnce(
-      new ApiError('时间必须使用 HH:MM 格式。', 400, 'scheduled_rescan.time'),
-    )
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    expect(time.attributes('aria-invalid')).toBe('true')
-    expect(document.activeElement).toBe(time.element)
-    const [, rejected] = vi.mocked(api).mock.calls.at(-1)!
-    expect(JSON.parse(rejected!.body as string).settings).toMatchObject({
-      'scheduled_rescan.enabled': false,
-      'scheduled_rescan.time': '',
-    })
+    // 点击时钟图标打开真实面板，选择小时与分钟后按确定。
+    await pickers[0]!.get('.el-input__prefix .el-input__icon').trigger('mousedown')
+    await vi.waitFor(() => expect(document.querySelector('.el-time-panel')).not.toBeNull())
+    const panel = document.querySelector<HTMLElement>('.el-time-panel')!
+    const spinners = panel.querySelectorAll('.el-time-spinner__wrapper')
+    expect(spinners).toHaveLength(2)
+    spinners[0]!.querySelectorAll<HTMLElement>('.el-time-spinner__item')[23]!.click()
+    await nextTick()
+    spinners[1]!.querySelectorAll<HTMLElement>('.el-time-spinner__item')[30]!.click()
+    await nextTick()
+    const confirm = panel.querySelector<HTMLButtonElement>('button.confirm')!
+    expect(confirm.textContent).toBe('确定')
+    confirm.click()
+    await nextTick()
+    expect(start.element.value).toBe('23:30')
+    expect(start.element.closest('.is-field-dirty')).not.toBeNull()
 
-    const schedule = { 'scheduled_rescan.enabled': true, 'scheduled_rescan.time': '23:59' }
+    // 直接输入时间并用 Enter 确认，保存继续使用扁平的 HH:MM 字符串字段。
+    end.element.focus()
+    await end.setValue('05:45')
+    await end.trigger('keydown', { key: 'Enter', code: 'Enter' })
+    expect(end.element.value).toBe('05:45')
+    expect(end.element.closest('.is-field-dirty')).not.toBeNull()
+
+    const schedule = {
+      'scheduled_rescan.enabled': true,
+      'scheduled_rescan.start_time': '23:30',
+      'scheduled_rescan.end_time': '05:45',
+    }
     await toggle.trigger('click')
-    await time.setValue('23:59')
     vi.mocked(api).mockResolvedValueOnce({
       settings: { ...settings, ...schedule },
       revision: 'revision-2',
@@ -335,7 +361,36 @@ describe('系统配置分区布局', () => {
     expect(JSON.parse(saved!.body as string).settings).toMatchObject(schedule)
     expect(wrapper.get('[role="status"]').text()).toBe('配置已保存。')
     expect(toggle.attributes('aria-checked')).toBe('true')
-    expect(time.element.value).toBe('23:59')
+    expect(start.element.value).toBe('23:30')
+    expect(end.element.value).toBe('05:45')
+  })
+
+  it('定时重扫起止时间相同时显示后端字段错误并聚焦最晚停止时间', async () => {
+    wrapper = mount(ConfigurationView, { attachTo: document.body })
+    await flushPromises()
+    const end = wrapper.get<HTMLInputElement>('[id="scheduled_rescan.end_time"]')
+    end.element.focus()
+    await end.setValue('02:00')
+    await end.trigger('keydown', { key: 'Enter', code: 'Enter' })
+
+    const detail = '最晚停止时间不能与开始时间相同。'
+    vi.mocked(api).mockRejectedValueOnce(new ApiError(detail, 400, 'scheduled_rescan.end_time'))
+    getButton('保存配置').element.focus()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    const field = end.element.closest('.el-form-item')
+    expect(field?.getAttribute('aria-invalid')).toBe('true')
+    await vi.waitFor(() =>
+      expect(field?.querySelector('.el-form-item__error')?.textContent).toBe(detail),
+    )
+    expect(document.activeElement).toBe(end.element)
+    const [, rejected] = vi.mocked(api).mock.calls.at(-1)!
+    expect(JSON.parse(rejected!.body as string).settings).toMatchObject({
+      'scheduled_rescan.enabled': false,
+      'scheduled_rescan.start_time': '02:00',
+      'scheduled_rescan.end_time': '02:00',
+    })
   })
 
   it('读取和保存全部频率字段，ROI 按数组提交并保留模板相对路径', async () => {
@@ -451,7 +506,9 @@ describe('系统配置分区布局', () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
     await wrapper.get('#modbus_serial_port').setValue('COM8')
-    runtime.value = {
+    const timeInputs = wrapper.findAll<HTMLInputElement>('.configuration-time-picker input')
+    expect(timeInputs).toHaveLength(2)
+    const snapshot = {
       status: 'running',
       running: true,
       failure: '',
@@ -462,14 +519,36 @@ describe('系统配置分区布局', () => {
       machines: [],
       cycles: [],
     } satisfies Snapshot
+    runtime.value = snapshot
     await nextTick()
     expect(wrapper.text()).toContain('监测运行期间不能保存配置')
     expect(getButton('保存配置').attributes('disabled')).toBeDefined()
     expect(wrapper.get<HTMLInputElement>('#modbus_serial_port').element.value).toBe('COM8')
+    expect(timeInputs.every((input) => input.element.disabled)).toBe(true)
 
-    // 监测停止后可保存，未完成的请求继续锁住表单和重复提交。
+    runtime.value = {
+      ...snapshot,
+      status: 'stopped',
+      running: false,
+      rescan: {
+        status: 'running',
+        total: 2,
+        processed: 0,
+        updated: 0,
+        unchanged: 0,
+        skipped: 0,
+        failed: 0,
+        message: '正在重扫',
+      },
+    }
+    await nextTick()
+    expect(wrapper.text()).toContain('重扫尚未完全停止')
+    expect(timeInputs.every((input) => input.element.disabled)).toBe(true)
+
+    // 设备空闲后可保存，未完成的请求继续锁住表单和重复提交。
     runtime.value = null
     await nextTick()
+    expect(timeInputs.every((input) => !input.element.disabled)).toBe(true)
     expect(getButton('保存配置').attributes('disabled')).toBeUndefined()
     let completeSave!: (value: unknown) => void
     vi.mocked(api).mockImplementationOnce(() => new Promise((resolve) => (completeSave = resolve)))

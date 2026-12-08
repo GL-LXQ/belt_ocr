@@ -14,7 +14,13 @@ from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 
 from src.api.app import create_app, handle_app_error
-from src.config_util import ScheduledRescanConfig, load_config, load_scheduled_rescan_config, read_log_level
+from src.config_util import (
+    DEFAULT_SCHEDULED_RESCAN_CONFIG,
+    ScheduledRescanConfig,
+    load_config,
+    load_scheduled_rescan_config,
+    read_log_level,
+)
 from src.database import initialize_database_schema
 from src.exceptions import AppError, ConflictError, ValidationError
 from src.ocr_pipeline.config import load_ocr_pipeline_config
@@ -24,6 +30,13 @@ from src.runtime import system_runtime as system_runtime_module
 from src.runtime.runtime_host import RuntimeHost
 from src.service import configuration_service as configuration_service_module
 from src.service.configuration_service import ConfigurationService, EDITABLE_SECTIONS
+
+
+DEFAULT_SCHEDULE_SETTINGS = {
+    "scheduled_rescan.enabled": False,
+    "scheduled_rescan.start_time": "02:00",
+    "scheduled_rescan.end_time": "06:00",
+}
 
 
 def create_configuration_file(configuration_directory: Path) -> None:
@@ -62,64 +75,91 @@ def create_configuration_file(configuration_directory: Path) -> None:
     )
 
 
-def test_scheduled_rescan_defaults_do_not_rewrite_legacy_configuration(tmp_path):
+def test_missing_scheduled_rescan_shows_defaults_until_full_draft_is_saved(tmp_path, caplog):
     create_configuration_file(tmp_path)
     service = ConfigurationService(tmp_path)
     original_bytes = service.configuration_path.read_bytes()
     snapshot = service.read_configuration()
-    schedule = {"scheduled_rescan.enabled": False, "scheduled_rescan.time": "02:00"}
-
-    assert load_scheduled_rescan_config(tmp_path) == ScheduledRescanConfig()
-    assert {key: snapshot["settings"][key] for key in schedule} == schedule
-    saved = service.save_configuration(schedule, lambda: {"machines": []}, expected_revision=snapshot["revision"])
-    assert saved == snapshot
+    assert load_scheduled_rescan_config(tmp_path) == DEFAULT_SCHEDULED_RESCAN_CONFIG
+    assert "定时离线重扫配置无效，已停用定时调度" in caplog.text
+    assert {key: snapshot["settings"][key] for key in DEFAULT_SCHEDULE_SETTINGS} == DEFAULT_SCHEDULE_SETTINGS
     assert service.configuration_path.read_bytes() == original_bytes
+    saved = service.save_configuration(
+        DEFAULT_SCHEDULE_SETTINGS, lambda: {"machines": []}, expected_revision=snapshot["revision"],
+    )
+    assert saved["revision"] != snapshot["revision"]
+    assert yaml.safe_load(service.configuration_path.read_text(encoding="utf-8"))["scheduled_rescan"] == (
+        DEFAULT_SCHEDULED_RESCAN_CONFIG.model_dump()
+    )
 
 
-@pytest.mark.parametrize("raw_section", [None, [True, "02:00"], "invalid", {"enabled": True, "time": "24:00"}])
+@pytest.mark.parametrize(
+    "raw_section",
+    [
+        None, [True, "02:00"], "invalid", {"enabled": True, "time": "02:00"},
+        {"enabled": True, "start_time": "02:00"},
+        {"start_time": "02:00", "end_time": "06:00"},
+        {"enabled": True, "start_time": "02:00", "end_time": "02:00"},
+    ],
+)
 def test_invalid_scheduled_rescan_is_disabled_and_repairable(tmp_path, caplog, raw_section):
     create_configuration_file(tmp_path)
     service = ConfigurationService(tmp_path)
     with service.configuration_path.open("a", encoding="utf-8") as output:
         output.write(yaml.safe_dump({"scheduled_rescan": raw_section}))
 
-    assert load_scheduled_rescan_config(tmp_path) == ScheduledRescanConfig()
+    assert load_scheduled_rescan_config(tmp_path) == DEFAULT_SCHEDULED_RESCAN_CONFIG
     assert "定时离线重扫配置无效，已停用定时调度" in caplog.text
     assert load_config(tmp_path).database_path == tmp_path / "database.sqlite3"
     snapshot = service.read_configuration()
-    assert snapshot["settings"]["scheduled_rescan.enabled"] is False
-    assert snapshot["settings"]["scheduled_rescan.time"] == "02:00"
+    assert {key: snapshot["settings"][key] for key in DEFAULT_SCHEDULE_SETTINGS} == DEFAULT_SCHEDULE_SETTINGS
 
     # 完整草稿中的安全默认值也能修复磁盘上已有的错误段落。
-    schedule = {"scheduled_rescan.enabled": False, "scheduled_rescan.time": "02:00"}
-    saved = service.save_configuration(schedule, lambda: {"machines": []}, expected_revision=snapshot["revision"])
+    saved = service.save_configuration(
+        DEFAULT_SCHEDULE_SETTINGS, lambda: {"machines": []}, expected_revision=snapshot["revision"],
+    )
     assert saved["revision"] != snapshot["revision"]
-    assert yaml.safe_load(service.configuration_path.read_text(encoding="utf-8"))["scheduled_rescan"] == {
-        "enabled": False, "time": "02:00",
-    }
+    assert yaml.safe_load(service.configuration_path.read_text(encoding="utf-8"))["scheduled_rescan"] == (
+        DEFAULT_SCHEDULED_RESCAN_CONFIG.model_dump()
+    )
 
 
-@pytest.mark.parametrize("existing_section", [False, True])
-def test_scheduled_rescan_save_quotes_time_and_preserves_comments(tmp_path, existing_section):
+@pytest.mark.parametrize("existing_section", ["missing", "legacy", "current"])
+def test_scheduled_rescan_save_quotes_times_and_preserves_comments(tmp_path, existing_section):
     create_configuration_file(tmp_path)
     service = ConfigurationService(tmp_path)
-    if existing_section:
+    if existing_section != "missing":
         with service.configuration_path.open("a", encoding="utf-8") as output:
-            output.write("\nscheduled_rescan: # 定时计划\n  enabled: false\n  time: 02:00 # 执行时刻\n")
+            output.write("\nscheduled_rescan: # 定时计划\n  enabled: false # 开关\n")
+            if existing_section == "legacy":
+                output.write("  time: 02:00 # 执行时刻\n")
+            else:
+                output.write('  start_time: "02:00" # 执行时刻\n  end_time: "06:00" # 截止时刻\n')
 
     snapshot = service.read_configuration()
     service.save_configuration(
-        {"scheduled_rescan.enabled": True, "scheduled_rescan.time": "23:30"},
+        {
+            "scheduled_rescan.enabled": True,
+            "scheduled_rescan.start_time": "23:30",
+            "scheduled_rescan.end_time": "10:50",
+        },
         lambda: {"machines": []},
         expected_revision=snapshot["revision"],
     )
 
     saved_text = service.configuration_path.read_text(encoding="utf-8")
-    assert 'time: "23:30"' in saved_text
-    if existing_section:
+    assert '  start_time: "23:30"' in saved_text
+    assert '  end_time: "10:50"' in saved_text
+    assert "\n  time:" not in saved_text
+    if existing_section != "missing":
         assert "scheduled_rescan: # 定时计划" in saved_text
-        assert 'time: "23:30" # 执行时刻' in saved_text
-    assert load_scheduled_rescan_config(tmp_path) == ScheduledRescanConfig(enabled=True, time="23:30")
+        assert "enabled: true" in saved_text and "# 开关" in saved_text
+        assert 'start_time: "23:30" # 执行时刻' in saved_text
+    if existing_section == "current":
+        assert 'end_time: "10:50" # 截止时刻' in saved_text
+    assert load_scheduled_rescan_config(tmp_path) == ScheduledRescanConfig(
+        enabled=True, start_time="23:30", end_time="10:50",
+    )
 
 
 def test_application_starts_and_configuration_opens_with_invalid_schedule(tmp_path, caplog):
@@ -138,7 +178,7 @@ def test_application_starts_and_configuration_opens_with_invalid_schedule(tmp_pa
         response = client.get("/api/v1/configuration")
         assert response.status_code == 200
         assert response.json()["data"]["settings"]["scheduled_rescan.enabled"] is False
-        assert app.state.rescan_scheduler.config == ScheduledRescanConfig()
+        assert app.state.rescan_scheduler.config == DEFAULT_SCHEDULED_RESCAN_CONFIG
 
     assert "定时离线重扫配置无效，已停用定时调度" in caplog.text
     assert load_ocr_pipeline_config(configuration_path).roi.w == 1280
@@ -410,6 +450,7 @@ def test_unchanged_or_rejected_saves_preserve_commented_file(tmp_path: Path) -> 
         "capture_timeout_ms: 3000",
         "capture_timeout_ms: 3000 # 采集安全超时",
     )
+    source += yaml.safe_dump({"scheduled_rescan": DEFAULT_SCHEDULED_RESCAN_CONFIG.model_dump()})
     configuration_path.write_text(source, encoding="utf-8")
     service = ConfigurationService(tmp_path)
     snapshot = service.read_configuration()
@@ -926,6 +967,7 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
         "capture_timeout_ms": 2500,
     })
     expected["diagnostics"]["enabled"] = False
+    expected["scheduled_rescan"] = DEFAULT_SCHEDULED_RESCAN_CONFIG.model_dump()
     assert yaml.safe_load(configuration_path.read_text(encoding="utf-8")) == expected
     assert service.read_configuration()["settings"] == saved["settings"]
     assert service.read_configuration()["revision"] == saved["revision"]
@@ -1159,9 +1201,11 @@ def test_configuration_api_distinguishes_validation_conflict_and_monitoring_guar
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("enabled", "true"), ("enabled", 1),
-        ("time", "24:00"), ("time", "12:60"), ("time", "2:00"),
-        ("time", "02:00\n"), ("time", "０２:００"), ("time", 200), ("time", None),
+        ("enabled", "true"), ("enabled", 1), ("enabled", None),
+        ("start_time", "24:00"), ("start_time", "12:60"), ("start_time", "2:00"),
+        ("start_time", "02:00\n"), ("start_time", "０２:００"), ("start_time", 200),
+        ("start_time", ""), ("start_time", None), ("end_time", "24:00"),
+        ("end_time", ""), ("end_time", None),
     ],
 )
 def test_configuration_api_strictly_validates_schedule_even_if_disabled(configuration_api, field, value):
@@ -1171,12 +1215,49 @@ def test_configuration_api_strictly_validates_schedule_even_if_disabled(configur
     original_bytes = service.configuration_path.read_bytes()
     field_key = f"scheduled_rescan.{field}"
     response = client.put(route, json={
-        "settings": {"scheduled_rescan.enabled": False, field_key: value},
+        "settings": {**DEFAULT_SCHEDULE_SETTINGS, field_key: value},
         "revision": revision,
     })
 
     assert response.status_code == 400
     assert response.json()["data"] == {"field": field_key}
+    assert service.configuration_path.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_configuration_api_localizes_equal_schedule_times_to_end_time(configuration_api, enabled):
+    client, _, service = configuration_api
+    route = "/api/v1/configuration"
+    revision = client.get(route).json()["data"]["revision"]
+    original_bytes = service.configuration_path.read_bytes()
+    response = client.put(route, json={
+        "settings": {
+            "scheduled_rescan.enabled": enabled,
+            "scheduled_rescan.start_time": "00:00",
+            "scheduled_rescan.end_time": "00:00",
+        },
+        "revision": revision,
+    })
+
+    assert response.status_code == 400
+    assert response.json()["data"] == {"field": "scheduled_rescan.end_time"}
+    assert response.json()["message"] == "最晚停止时间不能与开始时间相同。"
+    assert service.configuration_path.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize("missing_field", DEFAULT_SCHEDULE_SETTINGS)
+def test_configuration_api_requires_complete_schedule_when_missing_from_disk(configuration_api, missing_field):
+    client, _, service = configuration_api
+    route = "/api/v1/configuration"
+    revision = client.get(route).json()["data"]["revision"]
+    original_bytes = service.configuration_path.read_bytes()
+    response = client.put(route, json={
+        "settings": {key: value for key, value in DEFAULT_SCHEDULE_SETTINGS.items() if key != missing_field},
+        "revision": revision,
+    })
+
+    assert response.status_code == 400
+    assert response.json()["data"] == {"field": missing_field}
     assert service.configuration_path.read_bytes() == original_bytes
 
 
@@ -1192,7 +1273,7 @@ def test_configuration_api_refreshes_scheduler_after_successful_save(configurati
         assert asyncio.get_running_loop().is_running()
 
     client.app.state.rescan_scheduler = SimpleNamespace(update_config=update_config)
-    submitted = {"scheduled_rescan.enabled": True, "scheduled_rescan.time": "23:59"}
+    submitted = {**DEFAULT_SCHEDULE_SETTINGS, "scheduled_rescan.enabled": True, "scheduled_rescan.start_time": "23:59"}
     conflict = client.put(route, json={"settings": submitted, "revision": "0" * 64})
     assert conflict.status_code == 409
     assert changes == []
@@ -1200,8 +1281,17 @@ def test_configuration_api_refreshes_scheduler_after_successful_save(configurati
     saved = client.put(route, json={"settings": submitted, "revision": revision})
     assert saved.status_code == 200
     assert saved.json()["message"] == "配置已保存。"
-    expected = ScheduledRescanConfig(enabled=True, time="23:59")
+    expected = ScheduledRescanConfig(enabled=True, start_time="23:59", end_time="06:00")
     assert changes == [(expected, expected)]
+
+    # 已有完整段落可通过 API 只改最晚停止时间。
+    changed = client.put(route, json={
+        "settings": {"scheduled_rescan.end_time": "00:00"},
+        "revision": saved.json()["data"]["revision"],
+    })
+    assert changed.status_code == 200
+    expected = ScheduledRescanConfig(enabled=True, start_time="23:59", end_time="00:00")
+    assert changes[-1] == (expected, expected)
 
 
 @pytest.mark.asyncio
@@ -1227,7 +1317,8 @@ async def test_cancelled_configuration_request_still_refreshes_committed_schedul
         headers=client.headers,
     ) as async_client:
         request = asyncio.create_task(async_client.put("/api/v1/configuration", json={
-            "settings": {"scheduled_rescan.enabled": True}, "revision": snapshot["revision"],
+            "settings": {**DEFAULT_SCHEDULE_SETTINGS, "scheduled_rescan.enabled": True},
+            "revision": snapshot["revision"],
         }))
         try:
             await asyncio.wait_for(write_started.wait(), 2)
@@ -1237,7 +1328,7 @@ async def test_cancelled_configuration_request_still_refreshes_committed_schedul
         with pytest.raises(asyncio.CancelledError):
             await request
 
-    expected = ScheduledRescanConfig(enabled=True)
+    expected = ScheduledRescanConfig(enabled=True, start_time="02:00", end_time="06:00")
     assert load_scheduled_rescan_config(service.configuration_directory) == expected
     update_config.assert_called_once_with(expected)
 

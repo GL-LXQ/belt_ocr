@@ -1,18 +1,18 @@
 """验证本地定时时刻、热更新、短窗口和回拨防重。"""
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, time
 from types import SimpleNamespace
 
 import pytest
 
-from src.config_util import ScheduledRescanConfig
+from src.config_util import DEFAULT_SCHEDULED_RESCAN_CONFIG, ScheduledRescanConfig
 from src.runtime import rescan_scheduler
-from src.runtime.rescan_scheduler import RescanScheduler
+from src.runtime.rescan_scheduler import RescanScheduler, plan_stop_time
 
 
-def schedule(at="02:00"):
-    return ScheduledRescanConfig(enabled=True, time=at)
+def schedule(start="02:00", end="06:00"):
+    return ScheduledRescanConfig(enabled=True, start_time=start, end_time=end)
 
 
 async def wait_for_plan(scheduler, target):
@@ -32,8 +32,9 @@ async def test_start_and_config_save_never_backfill_a_past_time(clock):
     clock.now = datetime(2026, 12, 8, 2, 1)
     calls = asyncio.Queue()
 
-    async def trigger(in_window):
+    async def trigger(in_window, stop_at):
         assert in_window()
+        assert stop_at == datetime(2026, 12, 9, 6)
         calls.put_nowait(clock.now)
 
     scheduler = RescanScheduler(trigger, lambda: clock.now)
@@ -50,23 +51,27 @@ async def test_start_and_config_save_never_backfill_a_past_time(clock):
         clock.now = datetime(2026, 12, 8, 23, 31)
         scheduler.update_config(schedule("23:30"))
         assert await asyncio.wait_for(calls.get(), 2) == clock.now
-        scheduler.update_config(ScheduledRescanConfig())
+        scheduler.update_config(DEFAULT_SCHEDULED_RESCAN_CONFIG)
         assert scheduler.next_run is None
     finally:
         await scheduler.stop()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wake_minute, triggered", [(4, True), (5, False), (30, False)])
-async def test_resume_considers_only_current_days_trigger_window(clock, wake_minute, triggered):
+@pytest.mark.parametrize(
+    "end_time, wake_minute, triggered",
+    [("06:00", 4, True), ("06:00", 5, False), ("06:00", 30, False), ("02:02", 1, True), ("02:02", 2, False)],
+)
+async def test_resume_considers_only_current_days_trigger_window(clock, end_time, wake_minute, triggered):
     calls = asyncio.Queue()
 
-    async def trigger(in_window):
+    async def trigger(in_window, stop_at):
         assert in_window()
+        assert stop_at == datetime.combine(clock.now.date(), time.fromisoformat(end_time))
         calls.put_nowait(clock.now)
 
     scheduler = RescanScheduler(trigger, lambda: clock.now)
-    scheduler.start(schedule())
+    scheduler.start(schedule(end=end_time))
     clock.now = datetime(2026, 12, 10, 2, wake_minute)
     try:
         await wait_for_plan(scheduler, datetime(2026, 12, 11, 2))
@@ -82,7 +87,7 @@ async def test_resume_considers_only_current_days_trigger_window(clock, wake_min
 async def test_same_day_new_time_can_trigger_after_previous_time_was_attempted(clock):
     calls = asyncio.Queue()
 
-    async def trigger(in_window):
+    async def trigger(in_window, _stop_at):
         assert in_window()
         calls.put_nowait(clock.now)
 
@@ -111,7 +116,7 @@ async def test_same_day_new_time_can_trigger_after_previous_time_was_attempted(c
 async def test_large_clock_rollback_realigns_and_keeps_earlier_attempts(clock):
     calls = asyncio.Queue()
 
-    async def trigger(in_window):
+    async def trigger(in_window, _stop_at):
         assert in_window()
         calls.put_nowait(clock.now)
 
@@ -141,7 +146,7 @@ async def test_large_clock_rollback_realigns_and_keeps_earlier_attempts(clock):
 async def test_clock_rollback_across_midnight_can_restore_previous_days_future_slot(clock):
     calls = asyncio.Queue()
 
-    async def trigger(in_window):
+    async def trigger(in_window, _stop_at):
         assert in_window()
         calls.put_nowait(clock.now)
 
@@ -161,7 +166,7 @@ async def test_clock_rollback_across_midnight_can_restore_previous_days_future_s
 async def test_yesterdays_late_slot_does_not_trigger_after_midnight(clock):
     calls = asyncio.Queue()
 
-    async def trigger(in_window):
+    async def trigger(in_window, _stop_at):
         assert in_window()
         calls.put_nowait(clock.now)
 
@@ -173,5 +178,35 @@ async def test_yesterdays_late_slot_does_not_trigger_after_midnight(clock):
         assert calls.empty()
         clock.now = datetime(2026, 12, 9, 23, 59)
         assert await asyncio.wait_for(calls.get(), 2) == clock.now
+    finally:
+        await scheduler.stop()
+
+
+@pytest.mark.parametrize(
+    "target, expected",
+    [
+        (datetime(2026, 12, 8, 2), datetime(2026, 12, 8, 6)),
+        (datetime(2026, 12, 31, 23), datetime(2027, 1, 1, 6)),
+    ],
+)
+def test_cutoff_uses_planned_trigger_date(target, expected):
+    assert plan_stop_time(target, time(6)) == expected
+
+
+@pytest.mark.asyncio
+async def test_start_window_rechecks_short_cutoff_after_waiting_for_resources(clock):
+    calls = asyncio.Queue()
+
+    async def trigger(in_window, stop_at):
+        assert in_window()
+        clock.now = stop_at
+        assert not in_window()
+        calls.put_nowait(stop_at)
+
+    scheduler = RescanScheduler(trigger, lambda: clock.now)
+    scheduler.start(schedule(end="02:02"))
+    try:
+        clock.now = datetime(2026, 12, 8, 2, 1)
+        assert await asyncio.wait_for(calls.get(), 2) == datetime(2026, 12, 8, 2, 2)
     finally:
         await scheduler.stop()

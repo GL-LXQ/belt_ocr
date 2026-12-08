@@ -26,6 +26,8 @@ from src.service.gpu_memory_service import GpuMemoryPeakMonitor
 
 logger = logging.getLogger(__name__)
 timing_logger = logging.getLogger("cycle.timing")
+RESCAN_CUTOFF_POLL_SECONDS = 1
+RESCAN_CUTOFF_MESSAGE = "已到最晚停止时间，定时重扫已自动停止。"
 
 def summarize_failure(error: Exception) -> str:
     """将已有故障转换为操作员可读的原因。
@@ -104,6 +106,7 @@ class RuntimeHost:
         self.rescan_task: asyncio.Task | None = None
         self.rescan_reports: set[asyncio.Task] = set()
         self.rescan_stop_requested = threading.Event()
+        self.rescan_exit_requested = False
         self.rescan_status = "idle"
         self.rescan_message = ""
         self.rescan_label = "重扫"
@@ -473,6 +476,8 @@ class RuntimeHost:
         service: CycleRescanService,
         *,
         scheduled_window: Callable[[], bool] | None = None,
+        scheduled_stop_at: datetime | None = None,
+        clock: Callable[[], datetime] = datetime.now,
         report_failure: Callable[[str, Exception], int] | None = None,
     ) -> Result:
         """登记一批重扫任务，并在启动和清理期间保护设备。
@@ -480,6 +485,8 @@ class RuntimeHost:
         Args:
             service: 与历史页共用周期记录服务的重扫业务入口。
             scheduled_window: 定时触发时检查当前计划仍可启动，手动重扫省略。
+            scheduled_stop_at: 本轮定时重扫的最晚停止时刻。
+            clock: 与定时计划共用的本地时钟。
             report_failure: 定时批次失败时保存系统异常的同步入口。
 
         Returns:
@@ -491,6 +498,8 @@ class RuntimeHost:
         async with self.command_lock:
             if scheduled_window is not None and not scheduled_window():
                 return Result.error("已离开计划触发窗口。")
+            if self.rescan_exit_requested:
+                return Result.error("服务正在退出，无法重扫。", self.snapshot())
             conflict = self.get_device_conflict("监测未完全停止或服务正在退出，无法重扫。")
             if conflict:
                 return Result.error(conflict, self.snapshot())
@@ -518,9 +527,10 @@ class RuntimeHost:
                 except asyncio.CancelledError:
                     self._release_unstarted_rescan(ownership, report_failure)
                     raise
-                if not scheduled_window():
+                if self.rescan_exit_requested or not scheduled_window():
                     self._release_unstarted_rescan(ownership, report_failure)
-                    return Result.error("已离开计划触发窗口。")
+                    reason = "服务正在退出，无法重扫。" if self.rescan_exit_requested else "已离开计划触发窗口。"
+                    return Result.error(reason)
 
             self.rescan_stop_requested.clear()
             self.rescan_status = "starting"
@@ -532,7 +542,8 @@ class RuntimeHost:
             self.rescan_total = 0
             self.rescan_counts = dict.fromkeys(self.rescan_counts, 0)
             self.rescan_task = asyncio.create_task(
-                self._run_rescan(service, ownership, report_failure, startup_failure), name="beltvision-rescan",
+                self._run_rescan(service, ownership, report_failure, startup_failure, scheduled_stop_at, clock),
+                name="beltvision-rescan",
             )
             self.publish_snapshot()
             return Result.ok(self.snapshot())
@@ -559,12 +570,32 @@ class RuntimeHost:
             停止请求后的完整快照。
         """
         async with self.command_lock:
-            if self.rescan_status in {"starting", "running"}:
-                self.rescan_stop_requested.set()
-                self.rescan_status = "stopping"
-                self.rescan_message = f"正在停止{self.rescan_label}并释放 OCR 资源。"
-                self.publish_snapshot()
+            self._request_rescan_stop(f"正在停止{self.rescan_label}并释放 OCR 资源。")
             return Result.ok(self.snapshot())
+
+    def _request_rescan_stop(self, message: str) -> bool:
+        """在命令锁内登记首次停止请求，保留此前的停止原因。"""
+        if self.rescan_status not in {"starting", "running"}:
+            return False
+        self.rescan_stop_requested.set()
+        self.rescan_status = "stopping"
+        self.rescan_message = message
+        self.publish_snapshot()
+        return True
+
+    async def _stop_rescan_at_cutoff(self, stop_at: datetime, clock: Callable[[], datetime]) -> bool:
+        """核对本地时钟，返回是否由本轮截止监控发起停止。"""
+        while not self.rescan_exit_requested and not self.rescan_stop_requested.is_set():
+            remaining = (stop_at - clock()).total_seconds()
+            if remaining > 0:
+                await asyncio.sleep(min(remaining, RESCAN_CUTOFF_POLL_SECONDS))
+                continue
+            async with self.command_lock:
+                if clock() >= stop_at:
+                    return not self.rescan_exit_requested and self._request_rescan_stop(
+                        "已到最晚停止时间，正在停止定时重扫。",
+                    )
+        return False
 
     async def _run_rescan(
         self,
@@ -572,6 +603,8 @@ class RuntimeHost:
         ownership: HardwareOwnershipLock | None,
         report_failure: Callable[[str, Exception], int] | None,
         startup_failure: OSError | None,
+        stop_at: datetime | None,
+        clock: Callable[[], datetime],
     ) -> None:
         """持有跨进程设备锁，直到重扫服务确认 OCR 已退出。"""
         scheduled = ownership is not None
@@ -581,6 +614,8 @@ class RuntimeHost:
         message = f"{label}已停止。"
         failure = None
         run_options = {"scheduled": True} if scheduled else {}
+        cutoff_task: asyncio.Task[bool] | None = None
+        stopped_at_cutoff = False
 
         def report_started(total: int) -> None:
             self.rescan_total = total
@@ -602,8 +637,15 @@ class RuntimeHost:
                 return
             if not scheduled:
                 await run_blocking_operation(ownership.acquire)
-            if self.rescan_stop_requested.is_set():
+            if self.rescan_stop_requested.is_set() or self.rescan_exit_requested:
                 return
+            if scheduled and stop_at is not None:
+                if clock() >= stop_at:
+                    stopped_at_cutoff = True
+                    return
+                cutoff_task = asyncio.create_task(
+                    self._stop_rescan_at_cutoff(stop_at, clock), name="beltvision-rescan-cutoff",
+                )
             logger.info("%s开始扫描待复核记录", "定时重扫" if scheduled else "手动重扫")
             result = await service.run(
                 self.rescan_stop_requested, on_started=report_started, on_result=report_result, **run_options,
@@ -624,8 +666,19 @@ class RuntimeHost:
             status = "failed"
             message = f"{label}失败：{summarize_failure(error)}"
             failure = error
-            logger.exception("%s任务失败", label)
         finally:
+            # 先回收本轮截止任务，之后才允许下一轮取得设备锁。
+            if cutoff_task is not None:
+                cutoff_task.cancel()
+                cutoff_result, = await asyncio.gather(cutoff_task, return_exceptions=True)
+                stopped_at_cutoff = cutoff_result is True
+            if stopped_at_cutoff and status != "cleanup_failed":
+                status = "idle"
+                message = RESCAN_CUTOFF_MESSAGE
+                failure = None
+            elif failure is not None and status == "failed":
+                logger.error("%s任务失败", label, exc_info=failure)
+
             if status != "cleanup_failed":
                 try:
                     ownership.release()
@@ -1279,6 +1332,10 @@ class RuntimeHost:
                     datetime.now(timezone.utc).isoformat(),
                 )
 
+    def prepare_rescan_shutdown(self) -> None:
+        """关窗先接管重扫停止请求，等待调度入口退出后再发出停止信号。"""
+        self.rescan_exit_requested = True
+
     async def shutdown(self) -> None:
         """在后台退出前结束相机操作、重扫和监测。
 
@@ -1289,6 +1346,7 @@ class RuntimeHost:
             无返回值。监测收尾后会通知所有正在接收状态的页面。
         """
         # 通知本机后台即将退出。
+        self.prepare_rescan_shutdown()
         self.closing = True
         self.application_exit_requested.set()
         await self.stop_rescan()

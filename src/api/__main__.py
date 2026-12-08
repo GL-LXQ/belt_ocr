@@ -30,7 +30,7 @@ if str(PROJECT_DIRECTORY) not in sys.path:
 
 import uvicorn
 
-from src.api.app import create_app, shutdown_runtime
+from src.api.app import create_app, request_runtime_shutdown, shutdown_runtime
 from src.config_util import read_log_level
 from src.logging_config import configure_runtime_logging, get_runtime_log_directory, report_log_io_error
 
@@ -204,7 +204,7 @@ async def serve_backend(options: dict, desktop: bool, output) -> int:
 
                 # 将桌面退出通知投递到后端所属事件循环。
                 if not loop.is_closed():
-                    loop.call_soon_threadsafe(shutdown_event.set)
+                    loop.call_soon_threadsafe(request_runtime_shutdown, application)
             threading.Thread(target=watch_parent_input, name="desktop-parent-watch", daemon=True).start()
 
         # 退出命令与操作系统信号共用先清理、后关闭服务的顺序。

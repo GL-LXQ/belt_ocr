@@ -4,8 +4,10 @@ from dataclasses import dataclass, field
 import logging
 import math
 from pathlib import Path
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationInfo, field_validator
+from pydantic_core import PydanticCustomError
 
 from src.enums import FrequencyMode
 from src.exceptions import ConfigurationValidationError
@@ -733,13 +735,28 @@ def read_log_level(configuration_directory: Path) -> str | None:
     return (section_settings.get("logging") or {}).get("log_level")
 
 
+RescanTime = Annotated[str, Field(strict=True, pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
+
+
 class ScheduledRescanConfig(BaseModel):
     """独立于在线监测配置的本地定时重扫计划。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    enabled: StrictBool = False
-    time: str = Field(default="02:00", strict=True, pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    enabled: StrictBool
+    start_time: RescanTime
+    end_time: RescanTime
+
+    @field_validator("end_time")
+    @classmethod
+    def validate_end_time(cls, end_time: str, info: ValidationInfo) -> str:
+        """禁止选择与开始时间相同的截止时刻。"""
+        if end_time == info.data.get("start_time"):
+            raise PydanticCustomError("equal_rescan_times", "最晚停止时间不能与开始时间相同。")
+        return end_time
+
+
+DEFAULT_SCHEDULED_RESCAN_CONFIG = ScheduledRescanConfig(enabled=False, start_time="02:00", end_time="06:00")
 
 
 def load_scheduled_rescan_config(configuration_directory: Path) -> ScheduledRescanConfig:
@@ -755,10 +772,10 @@ def load_scheduled_rescan_config(configuration_directory: Path) -> ScheduledResc
         document = load_yaml_document(configuration_directory / "config.yaml")
         return ScheduledRescanConfig.model_validate(document.get("scheduled_rescan", {}))
     except FileNotFoundError:
-        return ScheduledRescanConfig()
+        return DEFAULT_SCHEDULED_RESCAN_CONFIG
     except (OSError, ValueError) as error:
         logger.warning("定时离线重扫配置无效，已停用定时调度。%s", error)
-        return ScheduledRescanConfig()
+        return DEFAULT_SCHEDULED_RESCAN_CONFIG
 
 
 def load_config(configuration_directory: Path) -> AppConfig:

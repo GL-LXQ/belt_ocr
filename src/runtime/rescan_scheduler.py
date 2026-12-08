@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import datetime, time, timedelta
 
-from src.config_util import ScheduledRescanConfig
+from src.config_util import DEFAULT_SCHEDULED_RESCAN_CONFIG, ScheduledRescanConfig
 
 
 CLOCK_CHECK_SECONDS = 30
@@ -18,17 +18,23 @@ def plan_next_run(now: datetime, scheduled_time: time) -> datetime:
     return target if target >= now else target + DAILY_INTERVAL
 
 
+def plan_stop_time(target: datetime, end_time: time) -> datetime:
+    """按触发日计算本轮截止时刻，跨午夜时顺延一天。"""
+    stop_at = datetime.combine(target.date(), end_time)
+    return stop_at if stop_at > target else stop_at + DAILY_INTERVAL
+
+
 class RescanScheduler:
     """在应用事件循环中等待计划，按本地日期和时刻去重。"""
 
     def __init__(
         self,
-        trigger: Callable[[Callable[[], bool]], Awaitable[None]],
+        trigger: Callable[[Callable[[], bool], datetime], Awaitable[None]],
         clock: Callable[[], datetime] = datetime.now,
     ) -> None:
         self.trigger = trigger
         self.clock = clock
-        self.config = ScheduledRescanConfig()
+        self.config = DEFAULT_SCHEDULED_RESCAN_CONFIG
         self.changed = asyncio.Event()
         self.next_run: datetime | None = None
         self.attempted_runs: set[datetime] = set()
@@ -43,7 +49,7 @@ class RescanScheduler:
         self.revision += 1
         self.next_run = None
         if config.enabled:
-            self.next_run = plan_next_run(self.clock(), time.fromisoformat(config.time))
+            self.next_run = plan_next_run(self.clock(), time.fromisoformat(config.start_time))
         self.changed.set()
 
     def start(self, config: ScheduledRescanConfig) -> None:
@@ -59,9 +65,9 @@ class RescanScheduler:
             self.task = None
 
     @staticmethod
-    def in_window(target: datetime, now: datetime) -> bool:
+    def in_window(target: datetime, stop_at: datetime, now: datetime) -> bool:
         """判断实际启动时刻是否仍在目标日的容错窗口内。"""
-        return target.date() == now.date() and target <= now < target + TRIGGER_WINDOW
+        return target.date() == now.date() and target <= now < min(target + TRIGGER_WINDOW, stop_at)
 
     async def run(self) -> None:
         """只在到点时登记尝试并通知宿主，等待期间只比较时钟。"""
@@ -88,8 +94,11 @@ class RescanScheduler:
 
             # 占用跳过也计为一次尝试，改到不同的时刻会形成新的计划。
             self.next_run = target + DAILY_INTERVAL
-            if target in self.attempted_runs or not self.in_window(target, now):
+            stop_at = plan_stop_time(target, time.fromisoformat(self.config.end_time))
+            if target in self.attempted_runs or not self.in_window(target, stop_at, now):
                 continue
             self.attempted_runs.add(target)
             revision = self.revision
-            await self.trigger(lambda: self.revision == revision and self.in_window(target, self.clock()))
+            await self.trigger(
+                lambda: self.revision == revision and self.in_window(target, stop_at, self.clock()), stop_at,
+            )

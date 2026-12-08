@@ -1,7 +1,9 @@
 """创建 FastAPI 接口，并管理共享业务服务和后台监测。"""
 
 import asyncio
+from collections.abc import Callable
 from contextlib import asynccontextmanager
+from datetime import datetime
 import json
 import logging
 from pathlib import Path
@@ -58,10 +60,18 @@ logger = logging.getLogger(__name__)
 EVIDENCE_CLEANUP_INTERVAL_SECONDS = 60 * 60
 
 
+def request_runtime_shutdown(application: FastAPI) -> None:
+    """先登记关窗，再通知桌面入口开始清理。"""
+    application.state.runtime_host.prepare_rescan_shutdown()
+    application.state.shutdown_requested.set()
+
+
 async def shutdown_runtime(application: FastAPI) -> None:
     """关闭定时入口，再停止在途任务与 SSE。"""
+    host = application.state.runtime_host
+    host.prepare_rescan_shutdown()
     await application.state.rescan_scheduler.stop()
-    await application.state.runtime_host.shutdown()
+    await host.shutdown()
 
 
 async def run_evidence_cleanup(service: CycleRecordService, stop_requested: Event) -> None:
@@ -241,11 +251,13 @@ def create_app(
         application.state.runtime_host = shared_runtime_host
         application.state.shutdown_requested = asyncio.Event()
 
-        async def trigger_rescan(in_window) -> None:
+        async def trigger_rescan(in_window: Callable[[], bool], stop_at: datetime) -> None:
             # 与手动重扫共用宿主，拒绝时只记录跳过原因。
             result = await shared_runtime_host.start_rescan(
                 application.state.cycle_rescan_service,
                 scheduled_window=in_window,
+                scheduled_stop_at=stop_at,
+                clock=scheduler.clock,
                 report_failure=application.state.abnormal_event_service.record_system_failure,
             )
             if not result.success:
@@ -268,6 +280,7 @@ def create_app(
                 )
             yield
         finally:
+            shared_runtime_host.prepare_rescan_shutdown()
             try:
                 await scheduler.stop()
                 # 打断间隔等待；有正在清理的记录时等工作线程结束。
@@ -457,7 +470,7 @@ def create_app(
         Returns:
             ApiResult(...)  # data.accepted=True，退出完成由进程结束确认
         """
-        request.app.state.shutdown_requested.set()
+        request_runtime_shutdown(request.app)
         return make_response(Result.ok({"accepted": True}))
 
     # 让桌面调试页能从 /api/v1 访问相机接口。
