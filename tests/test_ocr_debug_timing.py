@@ -34,9 +34,9 @@ def test_timing_counts_active_batch_work_without_interleaved_first_passes(
     detection.predict.side_effect = detect
     original_planner = backend._plan_detection_crops
 
-    def plan_crops(polygons, width):
+    def plan_crops(polygons, width, **options):
         current_time[0] += 2
-        return original_planner(polygons, width)
+        return original_planner(polygons, width, **options)
 
     monkeypatch.setattr(backend, "_plan_detection_crops", plan_crops)
     events = []

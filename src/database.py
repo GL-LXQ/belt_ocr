@@ -441,6 +441,8 @@ class Database:
         reviewed_lines: str | None,
         retained_evidence_filenames: str,
         frequency: FrequencyRevision | None = None,
+        *,
+        review_baseline: str | None = None,
     ) -> bool:
         """在统一数据库写锁内保存周期记录的人工复核结论。
 
@@ -450,6 +452,7 @@ class Database:
             reviewed_lines: 人工文字 JSON；确认原结果时为 None。
             retained_evidence_filenames: 已验证留存图片文件名 JSON。
             frequency: 随本次复核提交的频率修订。
+            review_baseline: 读取时的复核文字基线。
 
         Returns:
             True  # 本次完成了人工复核
@@ -463,6 +466,7 @@ class Database:
                 reviewed_lines,
                 retained_evidence_filenames,
                 frequency,
+                review_baseline=review_baseline,
             )
 
     def update_cycle_record(

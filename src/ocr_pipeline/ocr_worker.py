@@ -95,9 +95,14 @@ def run_ocr_worker(connection, config_path):
                 raise ValueError("未知 OCR 请求")
             kind, request_id, cycle_id, image_count = request_message[:4]
             collect_diagnostics = bool(request_message[4]) if len(request_message) == 5 else False
+            log_handler.request_id = request_id
+            if kind == "rescan":
+                from .rescan import run_rescan_request
+
+                run_rescan_request(connection, request_id, image_count, engine)
+                continue
             if kind != "recognize":
                 raise ValueError("未知 OCR 请求")
-            log_handler.request_id = request_id
 
             # 保存当前周期全部图片、原始帧编号和坐标元数据。
             cycle_frames = []

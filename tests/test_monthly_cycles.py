@@ -580,6 +580,10 @@ def test_old_month_review_edit_and_missing_evidence(installation, damaged_month)
         assert client.post("records/session-1/review", json={"selected_image_ids": [retained_id]}).status_code == 200
         assert [file.name for file in old.evidence_directory.iterdir()] == ["1.jpg"]
         (old.evidence_directory / "2.jpg").write_bytes(b"retry")
+        # 已完成的清理不会因有人重新放回文件而再次删图。
+        assert client.post("records/session-1/review/cleanup").status_code == 200
+        assert (old.evidence_directory / "2.jpg").exists()
+        assert repo.update_evidence_cleanup_status(old.cycle_id, True, 1)
         assert client.post("records/session-1/review/cleanup").status_code == 200
         assert not (old.evidence_directory / "2.jpg").exists()
         assert (pending.evidence_directory / "2.jpg").is_file()

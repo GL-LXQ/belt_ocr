@@ -25,7 +25,7 @@ import {
   VideoPause,
   VideoPlay,
 } from '@element-plus/icons-vue'
-import { runtime } from '../composables/useRuntime'
+import { rescanOccupiesDevices, runtime } from '../composables/useRuntime'
 import { useBeltCameraDebug } from '../composables/useBeltCameraDebug'
 import { api, errorText } from '../lib/api'
 import { roiNodes, type CameraRange } from '../lib/beltCameraDebug'
@@ -91,12 +91,13 @@ const exposureConfirmError = ref('')
 const savingExposure = ref(false)
 const native = isTauri()
 
-// 监测占用相机或设备还没清理完时，禁止启动调试预览。
+// 监测、重扫占用设备或资源仍未清理时，禁止调试预览。
 const monitoring = computed(
   () =>
-    !!runtime.value &&
-    (runtime.value.cleanup_failed ||
-      ['starting', 'running', 'stopping'].includes(runtime.value.status)),
+    rescanOccupiesDevices.value ||
+    (!!runtime.value &&
+      (runtime.value.cleanup_failed ||
+        ['starting', 'running', 'stopping'].includes(runtime.value.status))),
 )
 const belt = reactive(useBeltCameraDebug(monitoring))
 const beltOpticsFields = [
@@ -1067,7 +1068,7 @@ onBeforeUnmount(() => {
       type="warning"
       show-icon
       :closable="false"
-      title="监测运行中，请先停止监测"
+      :title="rescanOccupiesDevices ? '重扫尚未完全停止，暂不能调试相机' : '监测运行中，请先停止监测'"
     />
     <ElAlert
       v-if="tab === 'frequency' && error"

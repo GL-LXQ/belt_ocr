@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onDeactivated, reactive, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, reactive, ref, watch } from 'vue'
 import Decimal from 'decimal.js'
 import {
   ArrowLeft,
@@ -13,7 +13,7 @@ import {
   View,
   WarningFilled,
 } from '@element-plus/icons-vue'
-import { api, errorText } from '../lib/api'
+import { api, ApiError, errorText } from '../lib/api'
 import { effectiveLines, formatDate, formatFrequency, reviewLabels, reviewStatus } from '../lib/format'
 import { createHistorySearch } from '../lib/historySearch'
 import {
@@ -32,6 +32,16 @@ import {
 } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import { useRecords } from '../composables/useRecords'
+import {
+  connection,
+  controlRescan,
+  isRescanRunning,
+  monitoringRequestPending,
+  rescanCommandError,
+  rescanRefreshNeeded,
+  rescanRequestPending,
+  runtime,
+} from '../composables/useRuntime'
 import { resolveAdjustedPage, usePagedTableRowHeight } from '../composables/usePagedTableRowHeight'
 import RecordFilters from '../components/RecordFilters.vue'
 import StatePanel from '../components/StatePanel.vue'
@@ -76,9 +86,21 @@ const textSearch = computed(() => createHistorySearch(applied.value))
 const selectedId = ref('')
 const detail = useRequest<{ record: CycleRecord | null }>()
 const record = computed(() => detail.data.value?.record)
+const rescan = computed(() => runtime.value?.rescan)
+const rescanning = computed(() => isRescanRunning(rescan.value?.status))
+const rescanDisabledReason = computed(() => {
+  if (connection.value !== 'connected' || !rescan.value) return '检测服务未就绪。'
+  if (rescan.value.status === 'stopping') return '正在停止重扫。'
+  if (rescan.value.status === 'cleanup_failed' || runtime.value?.cleanup_failed)
+    return '设备尚未完成清理，请退出后重新启动。'
+  if (!rescanning.value && (runtime.value?.running || monitoringRequestPending.value))
+    return '请先停止现场监测。'
+  return ''
+})
 
 /** 人工复核与事后编辑共用的文字和频率草稿。 */
 interface ReviewDraft {
+  baseline?: string
   longText: string
   eightTexts: string[]
   threeText: string
@@ -92,12 +114,14 @@ const drafts = reactive<Record<string, ReviewDraft>>({})
 const saving = ref(false)
 const refreshingReview = ref(false)
 const saveError = ref('')
+const reviewBaselineConflict = ref(false)
 const saveMessage = ref('')
 const cleanupError = ref('')
 const cleanupRetrying = ref(false)
 const confirmVisible = ref(false)
 const confirmItems = ref<ReviewItem[]>([])
 const confirmWritesText = ref(false)
+const confirmReviewBaseline = ref<string>()
 const confirmCycleId = ref('')
 const confirmSelectedImageIds = ref<string[]>([])
 const confirmEvidenceCount = ref(0)
@@ -532,6 +556,7 @@ function getReviewFieldErrors(value: ReviewDraft, includeLengthError: boolean) {
  */
 function createReviewDraft(record: CycleRecord): ReviewDraft {
   const value: ReviewDraft = {
+    baseline: record.review_baseline,
     longText: '',
     eightTexts: [],
     threeText: '',
@@ -672,9 +697,20 @@ const cleanupWarning = computed(
 
 let detailSequence = 0
 let copySequence = 0
+let historyActive = true
 
+onActivated(() => {
+  historyActive = true
+})
 onDeactivated(() => {
+  historyActive = false
   selectedId.value = ''
+})
+
+watch(runtime, (snapshot, previous) => {
+  if (!historyActive || !snapshot || !rescanRefreshNeeded(snapshot, previous)) return
+  void load()
+  if (selectedId.value && !saving.value) void readDetail()
 })
 
 /**
@@ -693,6 +729,7 @@ watch(selectedId, (id) => {
   detailSequence += 1
   copySequence += 1
   saveError.value = ''
+  reviewBaselineConflict.value = false
   saveMessage.value = ''
   cleanupError.value = ''
   reviewAttempted.value = false
@@ -715,12 +752,36 @@ watch(selectedId, (id) => {
   }
 })
 
-watch(record, (value) => {
-  // 同一周期的文字和频率草稿只在首次打开时初始化。
+watch([record, confirmVisible], ([value, confirming], [previous]) => {
   if (!value) return
-  drafts[value.cycle_id] ??= createReviewDraft(value)
-  if (pending.value) void readFrequencyRange()
+  const current = drafts[value.cycle_id]
+  // 重扫写回后更新未改动草稿，人工编辑和确认中的草稿保留读取时的基线。
+  if (
+    !current ||
+    (current.baseline !== value.review_baseline &&
+      !current.textEdited &&
+      !current.frequencyEdited &&
+      !confirming &&
+      !saving.value)
+  )
+    drafts[value.cycle_id] = createReviewDraft(value)
+  if (!pending.value && confirming) {
+    confirmVisible.value = false
+    if (previous?.review_baseline !== value.review_baseline)
+      saveMessage.value = '重扫已写回并完成复核，详情已刷新。'
+  }
+  if (pending.value && value !== previous) void readFrequencyRange()
 })
+
+async function reloadReviewDraft() {
+  const id = selectedId.value
+  const currentDetail = detailSequence
+  await readDetail()
+  if (currentDetail !== detailSequence || detail.error.value || !record.value) return
+  drafts[id] = createReviewDraft(record.value)
+  reviewBaselineConflict.value = false
+  saveError.value = ''
+}
 
 /** 读取本次编辑使用的频率闭区间。 */
 function readFrequencyRange() {
@@ -882,6 +943,7 @@ function openReviewConfirmation() {
   }
   confirmItems.value = buildReviewItems(draft.value)
   confirmWritesText.value = draft.value.textEdited
+  confirmReviewBaseline.value = draft.value.baseline
   confirmCycleId.value = record.value.cycle_id
   confirmSelectedImageIds.value = [...selectedEvidenceImageIds.value]
   confirmEvidenceCount.value = evidenceCount.value ?? 0
@@ -905,12 +967,14 @@ async function completeReview() {
   confirmVisible.value = false
   saving.value = true
   saveError.value = ''
+  reviewBaselineConflict.value = false
   saveMessage.value = ''
   cleanupError.value = ''
   try {
     const result = await api<ReviewResult>(`/records/${encodeURIComponent(id)}/review`, {
       method: 'POST',
       body: JSON.stringify({
+        review_baseline: confirmReviewBaseline.value,
         reviewed_items: confirmWritesText.value ? reviewedItems : undefined,
         selected_image_ids: selectedImageIds,
         reviewed_frequency_hz: confirmWritesFrequency.value ? frequency || null : undefined,
@@ -930,8 +994,10 @@ async function completeReview() {
     }
     await load()
   } catch (failure) {
-    if (selectedId.value === id && currentDetail === detailSequence)
+    if (selectedId.value === id && currentDetail === detailSequence) {
       saveError.value = errorText(failure)
+      reviewBaselineConflict.value = failure instanceof ApiError && failure.field === 'review_baseline'
+    }
   } finally {
     saving.value = false
     refreshingReview.value = false
@@ -1031,6 +1097,26 @@ async function copyCycleId() {
             >
               {{ tag.label }}
             </ElTag>
+          </div>
+          <div class="history-rescan">
+            <ElButton
+              size="small"
+              :loading="rescanRequestPending"
+              :disabled="Boolean(rescanDisabledReason) || rescanRequestPending"
+              title="重扫近 30 天仍有 OCR 复核原因的记录"
+              @click="controlRescan(rescanning ? 'stop' : 'start')"
+            >
+              {{ rescanning ? '停止重扫' : '一键重扫' }}
+            </ElButton>
+            <span v-if="rescan && (rescan.message || rescan.total)" role="status">
+              <span v-if="rescan.message">{{ rescan.message }} </span>
+              <span v-if="rescan.total">
+                {{ rescan.processed }} / {{ rescan.total }} 条 · 写回 {{ rescan.updated }} · 无果
+                {{ rescan.unchanged }} · 跳过 {{ rescan.skipped }} · 失败 {{ rescan.failed }}
+              </span>
+            </span>
+            <span v-if="rescanDisabledReason" class="muted">{{ rescanDisabledReason }}</span>
+            <span v-if="rescanCommandError" role="alert">{{ rescanCommandError }}</span>
           </div>
         </template>
       </RecordFilters>
@@ -1717,7 +1803,11 @@ async function copyCycleId() {
                     v-if="saveError"
                     role="alert"
                     :title="saveError"
-                  />
+                  >
+                    <ElButton v-if="reviewBaselineConflict" text size="small" @click="reloadReviewDraft">
+                      放弃草稿并重新读取
+                    </ElButton>
+                  </ElAlert>
                   <p v-if="pending && !evidenceReady" class="muted">
                     证据图片列表尚未成功加载或没有可选择的图片，无法完成复核。
                   </p>
@@ -2250,6 +2340,14 @@ async function copyCycleId() {
 .history-applied-tags {
   padding: 6px 0 0;
   border-top: 1px solid var(--mist-border-soft);
+}
+
+.history-rescan {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
 }
 
 .history-results {

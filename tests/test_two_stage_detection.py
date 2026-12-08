@@ -222,6 +222,91 @@ def test_unknown_direction_completes_first_passes_but_skips_remaining_models(cre
     recognition.predict.assert_not_called()
 
 
+def test_rescan_reuses_first_boxes_for_second_detection_without_zero_box_fallback(create_backend):
+    backend, detection, recognition, _ = create_backend()
+    first_polygon = create_polygon(40, 100)
+    detection.predict.side_effect = [
+        [{"dt_polys": []}, {"dt_polys": [first_polygon]}],
+        [{"dt_polys": [create_polygon(25, 65, 210, 230)]}],
+    ]
+    images = [np.zeros((80, 300, 3), dtype=np.uint8) for _ in range(2)]
+    detected = backend.detect_rescan_batch(images)
+    assert detected[0][0] == [] and detected[0][1]["crops"] == []
+
+    # 一检只有一个文字组也可离线二检，未出框帧保持空结果。
+    result = backend.recognize_rescan_batch(images, detected)
+    assert result[0] == []
+    assert [line.text for line in result[1]] == ["1234567A"]
+    assert [len(call.kwargs["input"]) for call in detection.predict.call_args_list] == [2, 1]
+    recognition.predict.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "width, first_boxes, group_bounds, crop_bounds",
+    [
+        pytest.param(
+            1280, [(37, 80), (500, 560)], [(37, 80), (500, 560)], [], id="left-edge",
+        ),
+        pytest.param(
+            1280, [(500, 560), (1195, 1243)], [(500, 560), (1195, 1243)], [], id="right-edge",
+        ),
+        pytest.param(
+            1280, [(38, 90), (1194, 1242)], [(38, 90), (1194, 1242)], [(0, 130), (1154, 1280)],
+            id="exact-boundaries",
+        ),
+        pytest.param(1280, [(70, 120, 0, 40)], [(70, 120)], [(30, 160)], id="crop-margin"),
+        pytest.param(
+            1280, [(1, 8), (500, 560), (1245, 1275, 5, 15)], [(500, 560)], [(460, 600)],
+            id="edge-noise",
+        ),
+        pytest.param(100, [(3, 43)], [(3, 43)], [], id="minimum-edge-width"),
+    ],
+)
+def test_rescan_screens_unexpanded_valid_group_bounds(create_backend, width, first_boxes, group_bounds, crop_bounds):
+    backend, detection, recognition, _ = create_backend()
+    second_result = [{"dt_polys": [create_polygon(25, 65, 210, 230)]}]
+    detection.predict.side_effect = [
+        [{"dt_polys": [create_polygon(*box) for box in first_boxes]}],
+        *[second_result for _ in crop_bounds],
+    ]
+    images = [np.zeros((80, width, 3), dtype=np.uint8)]
+
+    plans = backend.detect_rescan_batch(images)
+    _, plan = plans[0]
+    assert [(group["x_min"], group["x_max"]) for group in plan["initial_groups"]] == group_bounds
+    assert [(crop["crop_x1"], crop["crop_x2"]) for crop in plan["crops"]] == crop_bounds
+
+    # 贴边帧连同同帧的居中文字组一起跳过二检及 REC。
+    result, = backend.recognize_rescan_batch(images, plans)
+    assert [line.text for line in result] == ["1234567A"] * len(crop_bounds)
+    assert detection.predict.call_count == 1 + len(crop_bounds)
+    if crop_bounds:
+        recognition.predict.assert_called_once()
+    else:
+        recognition.predict.assert_not_called()
+
+
+def test_rescan_screens_using_frame_width_before_batch_padding(create_backend):
+    backend, detection, recognition, _ = create_backend()
+    detection.predict.side_effect = [
+        [{"dt_polys": [create_polygon(350, 410)]}, {"dt_polys": [create_polygon(350, 410)]}],
+        [{"dt_polys": [create_polygon(25, 65, 210, 230)]}],
+    ]
+    images = [np.zeros((80, width, 3), dtype=np.uint8) for width in (300, 1280)]
+
+    # 相同坐标在窄图属于右侧补区，在宽图属于有效画面。
+    plans = backend.detect_rescan_batch(images)
+    first_inputs = detection.predict.call_args.kwargs["input"]
+    assert [image.shape[1] for image in first_inputs] == [1280, 1280]
+    assert [len(plan["crops"]) for _, plan in plans] == [0, 1]
+
+    narrow_result, wide_result = backend.recognize_rescan_batch(images, plans)
+    assert narrow_result == []
+    assert [line.text for line in wide_result] == ["1234567A"]
+    assert detection.predict.call_count == 2
+    recognition.predict.assert_called_once()
+
+
 @pytest.mark.parametrize("failed_pass", ["first", "second"])
 def test_detection_failure_remains_model_failure(create_backend, failed_pass):
     backend, detection, recognition, _ = create_backend()
@@ -308,8 +393,10 @@ def test_worker_backends_keep_independent_cycle_directions(create_backend):
 
 def test_zero_frame_fallback_uses_direction_from_other_frame(create_backend):
     backend, detection, recognition, _ = create_backend()
+    # 在线一检仍使用贴边组判向，并保留其二检裁剪。
+    first_polygons = [create_polygon(3, 103), *create_direction_polygons()[1:]]
     detection.predict.side_effect = [
-        [{"dt_polys": []}, {"dt_polys": create_direction_polygons()}],
+        [{"dt_polys": []}, {"dt_polys": first_polygons}],
         [{"dt_polys": [create_polygon(10, 50)]}],
         [{"dt_polys": [create_polygon(10, 50)]}],
     ]

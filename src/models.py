@@ -72,6 +72,7 @@ class OCRResult:
     review_reason: str | None = None  # 待复核原因
     recognized_confidences: tuple[float, ...] = ()  # 与最终文字按索引对应的原始识别置信度
     backup_lines: tuple[str, ...] = ()  # 按票序保留的长文本和 8 位备用编号
+    recognized_vote_count: int = 0  # 入选正式字的累计有效票数
 
 
 @dataclass(frozen=True)

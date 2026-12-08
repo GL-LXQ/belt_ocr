@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 
 from src.exceptions import CommitIntegrityConflictError, HistoryReadError, MonthSchemaError
 from src.repo.sqlite_config import (
@@ -1308,6 +1309,71 @@ class CycleRecordRepo:
         self.resolve_machine_names([record])
         return record
 
+    def iter_rescan_candidates(
+        self, start_time: str, end_time: str, stop_requested: Event,
+    ) -> Iterator[tuple[Path, str, str]]:
+        """按结束时间读取未写过复核文字的待复核周期，单月读取失败时直接报错。
+
+        Args:
+            start_time: 扫描的含起点 UTC 时间。
+            end_time: 扫描的排他终点 UTC 时间。
+            stop_requested: 用户已请求停止扫描的标志。
+
+        Returns:
+            逐条提供月库路径、周期编号和复核原因。
+        """
+        for month_path in self.list_month_databases(start_time, end_time):
+            if stop_requested.is_set():
+                return
+            try:
+                with self.open_month_database(month_path, read_only=True) as connection:
+                    rows = connection.execute(
+                        "SELECT cycle_id, review_reason FROM cycle_records "
+                        "WHERE needs_review = 1 AND reviewed_at IS NULL AND reviewed_lines IS NULL "
+                        "AND review_reason IS NOT NULL AND finish_time >= ? AND finish_time < ? "
+                        "ORDER BY finish_time DESC, cycle_id DESC",
+                        (start_time, end_time),
+                    )
+                    for cycle_id, review_reason in rows:
+                        if stop_requested.is_set():
+                            return
+                        yield month_path, cycle_id, review_reason
+            except (OSError, sqlite3.DatabaseError) as error:
+                if isinstance(error, sqlite3.ProgrammingError):
+                    raise
+                raise HistoryReadError([month_path.stem]) from error
+
+    def save_rescan_result(
+        self,
+        cycle_id: str,
+        month_path: Path,
+        reviewed_lines: str,
+        reviewed_at: str,
+        stop_requested: Event,
+    ) -> bool:
+        """只更新符合重扫条件的记录，频率齐备时同时结案。
+
+        Args:
+            cycle_id: 待复核周期编号。
+            month_path: 候选扫描已定位的月库。
+            reviewed_lines: 已终选的分类文字 JSON。
+            reviewed_at: 自动结案采用的 UTC ISO 时间。
+            stop_requested: 已取消的周期在取得事务后不写入。
+
+        Returns:
+            是否成功写入重扫结果。
+        """
+        return self._update_record(
+            cycle_id,
+            "UPDATE cycle_records SET reviewed_lines = ?, reviewed_at = CASE "
+            "WHEN final_frequency_hz IS NOT NULL AND instr(COALESCE(review_reason, ''), '缺少频率') = 0 "
+            "THEN ? ELSE reviewed_at END "
+            "WHERE cycle_id = ? AND needs_review = 1 AND reviewed_at IS NULL AND reviewed_lines IS NULL",
+            (reviewed_lines, reviewed_at, cycle_id),
+            month_path=month_path,
+            stop_requested=stop_requested,
+        )
+
     def complete_review(
         self,
         cycle_id: str,
@@ -1315,6 +1381,8 @@ class CycleRecordRepo:
         reviewed_lines: str | None,
         retained_evidence_filenames: str,
         frequency: FrequencyRevision | None = None,
+        *,
+        review_baseline: str | None = None,
     ) -> bool:
         """只对尚未复核的周期记录写入人工结论。
 
@@ -1324,11 +1392,12 @@ class CycleRecordRepo:
             reviewed_lines: 人工文字 JSON；确认原结果时为 None。
             retained_evidence_filenames: 已验证留存图片文件名 JSON。
             frequency: 人工频率修订，省略时保持原频率。
+            review_baseline: 读取时的复核文字版本，省略时兼容旧请求。
 
         Returns:
             返回示例：
                 True  # 本次完成了人工复核
-                False  # 记录已复核或不属于待复核记录
+                False  # 当前状态或读取基线不再符合提交条件
         """
         # 完成复核时写入时间和留存清单。
         assignments = "reviewed_at = ?, retained_evidence_filenames = ?"
@@ -1342,12 +1411,17 @@ class CycleRecordRepo:
             assignments += ", frequency_reviewed = 1, final_frequency_hz = ?"
             parameters += (frequency.value_hz,)
 
-        # 只受理首个待复核提交。
+        # 核对待复核状态和草稿版本，重扫写回与人工提交共用同一事务条件。
+        baseline_condition = ""
+        parameters += (cycle_id,)
+        if review_baseline is not None:
+            baseline_condition = " AND COALESCE(reviewed_lines, 'null') = ?"
+            parameters += (review_baseline,)
         return self._update_record(
             cycle_id,
             f"UPDATE cycle_records SET {assignments}, evidence_cleanup_pending = 1, evidence_cleanup_failed_count = 0 "
-            "WHERE cycle_id = ? AND needs_review = 1 AND reviewed_at IS NULL",
-            (*parameters, cycle_id),
+            "WHERE cycle_id = ? AND needs_review = 1 AND reviewed_at IS NULL" + baseline_condition,
+            parameters,
         )
 
     def update_record(
@@ -1453,6 +1527,7 @@ class CycleRecordRepo:
         parameters: tuple,
         *,
         month_path: Path | None = None,
+        stop_requested: Event | None = None,
     ) -> bool:
         """执行单条周期条件更新，遇到 SQLite 写锁竞争时重新连接并重试一次。"""
         for attempt_number in range(2):
@@ -1464,6 +1539,8 @@ class CycleRecordRepo:
                     connection = match[1]
                     with connection:
                         connection.execute("BEGIN IMMEDIATE")
+                        if stop_requested is not None and stop_requested.is_set():
+                            return False
                         return connection.execute(statement, parameters).rowcount == 1
             except sqlite3.OperationalError as error:
                 if not is_sqlite_busy_error(error) or attempt_number == 1:

@@ -5,6 +5,7 @@ import logging
 import os
 import sqlite3
 import stat
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from errno import ELOOP
@@ -177,16 +178,17 @@ class EvidenceService:
         """
         return self._list_files(cycle_id, apply_retained=True, record=record)
 
-    def list_all_files(self, cycle_id: str) -> tuple[list[EvidenceFile], str]:
+    def list_all_files(self, cycle_id: str, record: dict | None = None) -> tuple[list[EvidenceFile], str]:
         """枚举当前周期目录内的全部普通 JPG、JPEG 和 BMP 文件。
 
         Args:
             cycle_id: 请求处理的周期编号。
+            record: 已定位的周期记录。
 
         Returns:
             (证据文件列表, 目录状态)  # 不应用已复核周期的留存清单
         """
-        return self._list_files(cycle_id, apply_retained=False)
+        return self._list_files(cycle_id, apply_retained=False, record=record)
 
     def find_frequency_image(self, cycle_id: str, record: dict | None = None) -> EvidenceFile | None:
         """查找当前周期单独保存的表屏截图。
@@ -465,6 +467,26 @@ class EvidenceService:
             retained_names = record.get("retained_evidence_filenames") if record else None
             image_path = self._resolve_belt_image(directory, cycle_id, image_id, retained_names)
 
+        return self._open_evidence_file(image_path, lambda: self.read_saved_directory(cycle_id) / relative_parent)
+
+    def read_listed_image(self, image: EvidenceFile, saved_directory: Path) -> bytes:
+        """读取已枚举的周期原图，按打开时的实际文件和目录重新核对归属。
+
+        Args:
+            image: 当前周期目录枚举出的皮带证据文件。
+            saved_directory: 同一周期记录保存的证据目录。
+
+        Returns:
+            原图编码字节。
+        """
+        image_file, _, _ = self._open_evidence_file(image.path, lambda: saved_directory)
+        with image_file:
+            return image_file.read()
+
+    def _open_evidence_file(
+        self, image_path: Path, read_directory: Callable[[], Path],
+    ) -> tuple[BinaryIO, str, int]:
+        """按当前授权目录安全打开证据，由调用方关闭句柄。"""
         # 打开时再次拒绝链接，文件句柄固定本次响应读取的对象。
         try:
             no_follow_flag = getattr(os, "O_NOFOLLOW", 0)
@@ -475,7 +497,7 @@ class EvidenceService:
 
                 # 核对图片路径仍在原证据目录中。
                 opened = os.fstat(image_file.fileno())
-                directory = self.validate_directory(self.read_saved_directory(cycle_id) / relative_parent)
+                directory = self.validate_directory(read_directory())
                 current = image_path.lstat()
                 if image_path.is_symlink():
                     raise ForbiddenError("证据图片包含链接，无法安全打开。")

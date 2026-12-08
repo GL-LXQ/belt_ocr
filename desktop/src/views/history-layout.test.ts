@@ -5,8 +5,10 @@ import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-uti
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { configureApi } from '../lib/api'
+import { applySnapshot, connection, runtime, rescanCommandError } from '../composables/useRuntime'
 import { formatDate } from '../lib/format'
-import type { CycleRecord, EvidenceImage } from '../lib/types'
+import type { CycleRecord, EvidenceImage, RescanProgress } from '../lib/types'
+import { overviewSnapshot } from '../testOverview'
 import HistoryView from './HistoryView.vue'
 
 // 仅替换浮层挂载位置，保留标题槽、真实表单和证据组件。
@@ -196,8 +198,146 @@ beforeEach(() => {
 })
 afterEach(() => {
   wrappers.splice(0).forEach((wrapper) => wrapper.unmount())
+  runtime.value = null
+  connection.value = 'closed'
+  rescanCommandError.value = ''
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
+})
+
+describe('手动重扫', () => {
+  const idle: RescanProgress = {
+    status: 'idle',
+    total: 0,
+    processed: 0,
+    updated: 0,
+    unchanged: 0,
+    skipped: 0,
+    failed: 0,
+    message: '',
+  }
+
+  function snapshot(rescan: RescanProgress, revision = 0) {
+    return {
+      ...overviewSnapshot(),
+      status: 'stopped' as const,
+      running: false,
+      sequence: (runtime.value?.sequence ?? 0) + 1,
+      rescan,
+      rescan_records_revision: revision,
+    }
+  }
+
+  function publishRecoveredText() {
+    record = {
+      ...record,
+      reviewed_lines: ['2345678B', '001'],
+      reviewed_items: [
+        { category: '8', text: '2345678B' },
+        { category: '3', text: '001' },
+      ],
+      review_baseline: 'rescanned',
+    }
+    applySnapshot(
+      snapshot({ ...idle, status: 'running', total: 2, processed: 1, updated: 1 }, 1),
+      false,
+      'sse',
+    )
+  }
+
+  beforeEach(() => {
+    connection.value = 'connected'
+    applySnapshot(snapshot(idle), true)
+    record = { ...record, review_baseline: 'captured' }
+  })
+
+  it('监测期间禁用，手动启动和停止，并在结束时刷新列表', async () => {
+    applySnapshot({ ...snapshot(idle), status: 'running', running: true })
+    const defaultRespond = respond
+    respond = (url, options) => {
+      if (url.pathname === '/api/v1/rescan/start')
+        return success(snapshot({ ...idle, status: 'running', total: 2 }))
+      if (url.pathname === '/api/v1/rescan/stop')
+        return success(snapshot({ ...idle, status: 'stopping', total: 2 }))
+      return defaultRespond(url, options)
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(getButton(wrapper, '一键重扫').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('.history-rescan').text()).toContain('请先停止现场监测')
+    applySnapshot(snapshot(idle))
+    await flushPromises()
+    await getButton(wrapper, '一键重扫').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.history-rescan').text()).toContain('0 / 2 条')
+    await getButton(wrapper, '停止重扫').trigger('click')
+    await flushPromises()
+    expect(getButton(wrapper, '停止重扫').attributes('disabled')).toBeDefined()
+    applySnapshot(snapshot({ ...idle, total: 2, message: '重扫已停止。' }), false, 'sse')
+    await flushPromises()
+    expect(wrapper.get('.history-rescan').text()).toContain('重扫已停止')
+    expect(requests.filter(({ url }) => url.pathname === '/api/v1/records')).toHaveLength(2)
+  })
+
+  it('写回后刷新未修改的草稿，保留已有手选图', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    expect(getReviewField(wrapper, '8位文字')).toBe('1234567A')
+    publishRecoveredText()
+    await flushPromises()
+    expect(getReviewField(wrapper, '8位文字')).toBe('2345678B')
+    expect(wrapper.get<HTMLInputElement>('.evidence-select-checkbox input').element.checked).toBe(true)
+    expect(requests.filter(({ url }) => url.pathname === '/api/v1/records')).toHaveLength(2)
+  })
+
+  it('取消确认后，未编辑的草稿应用已读取的重扫文字', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    await wrapper.get('.history-review-actions button').trigger('click')
+    publishRecoveredText()
+    await flushPromises()
+    expect(getReviewField(wrapper, '8位文字')).toBe('1234567A')
+    const confirmation = wrapper.get('[aria-label="确认完成复核？"]')
+    await getButton(confirmation, '取消').trigger('click')
+    await flushPromises()
+    expect(getReviewField(wrapper, '8位文字')).toBe('2345678B')
+    expect(wrapper.get<HTMLInputElement>('.evidence-select-checkbox input').element.checked).toBe(true)
+  })
+
+  it('确认中保留已编辑草稿的旧基线，提交冲突后可重读且无需重新选图', async () => {
+    const defaultRespond = respond
+    respond = (url, options) => {
+      if (url.pathname === `${recordPath}/review`) {
+        expect(JSON.parse(String(options.body))).toMatchObject({ review_baseline: 'captured' })
+        return new Response(
+          JSON.stringify({
+            success: false,
+            data: { field: 'review_baseline' },
+            message: '记录已更新，请重新读取。',
+          }),
+          { status: 409 },
+        )
+      }
+      return defaultRespond(url, options)
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    await setReviewField(wrapper, '3位文字', '321')
+    await wrapper.get('.history-review-actions button').trigger('click')
+    publishRecoveredText()
+    await flushPromises()
+    expect(getReviewField(wrapper, '3位文字')).toBe('321')
+    await confirmReview(wrapper)
+    await flushPromises()
+    expect(wrapper.text()).toContain('记录已更新，请重新读取')
+    await getButton(wrapper, '放弃草稿并重新读取').trigger('click')
+    await flushPromises()
+    expect(getReviewField(wrapper, '3位文字')).toBe('001')
+    expect(wrapper.get<HTMLInputElement>('.evidence-select-checkbox input').element.checked).toBe(true)
+  })
 })
 
 describe('历史页布局还原', () => {

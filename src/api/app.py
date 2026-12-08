@@ -37,6 +37,7 @@ from src.service.abnormal_event_service import AbnormalEventService
 from src.service.machine_service import MachineService
 from src.service.configuration_service import ConfigurationService
 from src.service.cycle_record_service import CycleRecordService
+from src.service.cycle_rescan_service import CycleRescanService
 from src.api.abnormal_event_routes import create_abnormal_event_router
 from src.api.machine_routes import create_machine_router
 from src.api.cycle_record_routes import create_cycle_record_router
@@ -192,6 +193,9 @@ def create_app(
             application.state.cycle_record_service = cycle_record_service or CycleRecordService(
                 CycleRecordRepo(database_path),
                 configuration_directory=configuration_directory,
+            )
+            application.state.cycle_rescan_service = CycleRescanService(
+                configuration_directory, application.state.cycle_record_service,
             )
             application.state.abnormal_event_service = abnormal_event_service or AbnormalEventService(
                 AbnormalEventRepo(database_path)
@@ -407,6 +411,17 @@ def create_app(
             ApiResult(...)  # data 为停止请求后的完整快照
         """
         return make_runtime_response(await request.app.state.runtime_host.stop())
+
+    @application.post("/api/v1/rescan/start", response_model=ApiResult[RuntimeSnapshot])
+    async def start_rescan(request: Request):
+        """请求重扫近期仍需 OCR 复核的记录，返回完整快照。"""
+        state = request.app.state
+        return make_runtime_response(await state.runtime_host.start_rescan(state.cycle_rescan_service), 409)
+
+    @application.post("/api/v1/rescan/stop", response_model=ApiResult[RuntimeSnapshot])
+    async def stop_rescan(request: Request):
+        """请求停止重扫，返回资源释放前的完整快照。"""
+        return make_runtime_response(await request.app.state.runtime_host.stop_rescan())
 
     @application.post("/api/v1/shutdown", response_model=ApiResult[JsonValue])
     async def shutdown(request: Request):

@@ -21,6 +21,7 @@
 4. **证据保存与周期落库**：`MachineRuntime.try_finalize_cycle_result` / `store_cycle_result` -> `src/evidence_storage.py` 先落盘皮带原图（默认 JPG，可配 BMP）及可用的表屏截图 `frequency/frequency.jpg`，再经写锁建/验当月库并幂等落库（`src/database.py:write_cycle_record` -> `src/repo/cycle_record_repo.py:ensure_month_database` / `insert_or_verify_record`）。写盘或写库最终失败时仅尝试清理本次新建的图片与空目录，所有机台立即停止受理 START，保留 CLOSE 和在途保存，登记异常后停机。图片编码错误单独按本轮失败处理。
 5. **历史检索、复核与事后编辑**：桌面端 `desktop/src/views/HistoryView.vue` + `composables/useRecords.ts` -> `src/api/cycle_record_routes.py`（列表与详情、`POST /records/{cycle_id}/review`、`PUT /records/{cycle_id}` 或其 `/frequency` 子路径）-> `src/service/cycle_record_service.py`（搜索词标准化、`find_backup_matches`、修订校验与未选图清理）-> `src/repo/cycle_record_repo.py`（`get_record_page`、`_build_text_condition`）。待复核记录先提交人工结果与留图清单，再清理未选皮带图，失败可按清单重试。正常或已复核记录允许事后编辑文字和频率，保留复核时间与证据。
    - 记录状态分为正常（`needs_review = 0`）、待复核（`needs_review = 1 AND reviewed_at IS NULL`）和已复核（`needs_review = 1 AND reviewed_at IS NOT NULL`）。历史筛选、总览的落库记录状态与今日待复核数、当日记录汇总使用同一判定口径。
+   - 历史页手动重扫经 `POST /api/v1/rescan/start` 或 `/rescan/stop` → `RuntimeHost` → `CycleRescanService`。严格读取近 30 天的待复核月库，只处理有 OCR 复核原因且 `reviewed_lines IS NULL` 的周期。单个 OCR 子进程按 `image_batch_size` 单遍处理全部原图，每帧只读一次并完成 0° 和 180° 一检。一检各方向独立筛图。没有通过宽高筛选的文字组，或任一有效组在扩充裁剪边距前满足 `x_min < edge_width` 或 `x_max > width - edge_width`，该方向整帧跳过二检和 REC。`width` 取当前增强图宽度，`edge_width` 复用在线边缘宽度规则 `max(4, round(width * 0.03))`。每批以 `ocr_result_timeout_ms` 为硬期限，覆盖读图、传输和双向推理，最后一批同时覆盖整轮终选。周期级比较合法 8 位、类别数、有效票数和平均置信度。严格胜出且 OCR 通过才条件写入 `reviewed_lines`，频率齐备时同时写入 `reviewed_at`。双向均无有效识别结果时继续待人工复核。保留采集原值、原复核原因和全部原图。人工复核校验读取基线，重扫写回版本只刷新历史和总览统计。
 6. **异常事件、三工位总览与相机调试**
    - 异常事件走 `src/repo/abnormal_event_repo.py` -> `src/api/abnormal_event_routes.py` -> `desktop/src/views/AbnormalView.vue`，支持按机台、周期和发生日期筛选、查看日志上下文与标记处理。
    - 三工位总览走 `GET /api/v1/overview`（`CycleRecordService.get_overview_summary` -> `CycleRecordRepo.read_overview_records`，按数字 ID 升序取前三台未删除机台，含停用机。今日按本地完成小时分桶，周/月按自然日分桶，环比取上期同进度）-> `desktop/src/composables/useOverviewFeed.ts`（沿用 `useRuntime.ts` 的 `/state` 基线与 `/events` SSE 快照，可见且激活时每 45 秒校准统计）-> `OverviewView.vue`、`overviewTwinEngine.ts` 与 `lib/workshop/`。滚带跟随未关闭的现场周期，在线入库驱动抛带，双 AGV 认领满箱。默认 HIGH、60 FPS 上限、3 条满箱。独立车间预览位于 `docs/factory-agv-preview.html`。
@@ -52,7 +53,7 @@
   - **一轮周期**：有效 `START` 到落库或故障结束，**不等于皮带转一圈**；停拍、现场结束、OCR 完成、落库是四个独立时刻。
   - **皮带四类文字组**：恒从左向右运动，全周期朝向统一（0° 或 180°）；0° 从左到右为 `>8位`、`8位`（`[0-9]{7}[A-Z]`，≤6 行且各异）、`3位`（`[0-9]{3}`）、`2位`（`[0-9]{2}`），纯 ASCII 字母数字无标点，180° 相反，首尾 `2位` 与 `>8位` 不同框。
   - **正式字 / 备用字 / 复核底线**：`>8/3/2位` 按“票数↓ → 置信度↓ → 文字↑”取第 1 名，`8位` 取前 6 名按编号升序；`>8位` 第 2～4 名与 `8位` 第 7～9 名（各 ≤3 条）存 `backup_lines`。无原图或 OCR 执行失败、超时的周期按故障结束。OCR 通过时仅存正式字的去重皮带证据帧。`缺少频率` 独立触发复核，表屏截图按频率结算规则保存。
-  - **OCR 复核证据**：`初筛无合格图片` 保留首张有效帧起至 3 秒边界内交给初筛的全部周期帧。`无法确定文字方向` 再加入本轮送入 DET 的合格帧，按采集顺序去重。`未识别出有效文字` 和 `缺少 8位` 仅保留送入 DET 的合格帧，张数受 `capture_qualified_frame_count` 限制。
+  - **OCR 复核证据**：`初筛无合格图片`、`无法确定文字方向`、`未识别出有效文字`、`缺少 8位` 均保留首张有效帧起至 3 秒边界内交给初筛的全部周期帧，以及本轮送入 DET 的帧，并按采集顺序去重。
   - **相机采集中途断帧**：首张有效帧后，采集窗内连续缺帧达到 1 秒与三个配置帧周期中的较大值时，异步记录主库 `abnormal_events`。冷启动主动跳过的有效帧参与计时。有效采图完成时记录最长间隔、阈值、目标帧率和收帧统计。
 
 ## 3. 决策与红线
@@ -63,9 +64,9 @@
 - **DET 尺寸筛选与判向**：初步组最小宽度保持 10 px、高度 30 px。二检框高宽比上限由 `ocr.second_det_max_height_width_ratio` 控制，仓库配置为 1.2，缺省为 1.5；现场调低时需核对瘦窄短码 `11`。以首尾唯一最宽组判向，优先三组图投票，无合格三组图时才用宽度比 ≥1.5 的两组图。平票先按组高差择图，且排除无面积/非有限坐标框。
 - **二检后处理顺序与黑缝拆框边界**：二检框严格按「黑缝上下拆框 → 左右碎框合并 → 高宽比过滤」执行，先拆后合避免单侧粘连触发左右合并唯一搭档拒合，且在高宽比过滤前救回粘连短码；拆框采用「P95-P5 对比度校验 → 去背景与 `(13, 21)` 局部自适应二值化 → 搜角仅算方差分、选定角度后找行 → 白点占比邻域阈值与 `≥ 3 px` 连续暗排切缝 → 候选跨度中位数标尺配旋转有效行宽（`full_rows`）滤残字」，窄框（20～44 px）仅 0° 未切开时补搜微角；子框在局部摆正坐标内限位上下留边、横向取有效列并集，逆变换后限制在原框外接矩形与画幅交集内防邻行像素串入 REC，切不开安全退回原框。
 - **坚持 2D 连通域初筛，禁改 1D 梯度投影**：2D 高斯背景差 + 连通域几何（`宽 ≤ 1.3 × 高`）抗斜向反光；1D 列投影已在 `clean/` 证伪（误杀 29 帧）。
-- **停机清理、设备锁与 MVS 进程级互斥**：排空后先中止 OCR 再释放资源，回收失败置 `cleanup_failed` 并保留设备锁。桌面退出时等待现场收尾和周期落库，结束 SSE 推送后才进入 HTTP 的 10 秒优雅关闭等待。MVS `Initialize/Finalize` 为进程级全局操作，正式监测启动、运行、停止清理或清理失败时禁止海康调试枚举及两类相机预览。UVC 设备列表可独立枚举。两类预览通过 `RuntimeHost.command_lock`、跨进程 `HardwareOwnershipLock` 和会话租约互斥，切换前释放旧预览，连拍中禁止切换。活动皮带预览刷新设备复用当前 SDK。
+- **停机清理、设备锁与 MVS 进程级互斥**：排空后先中止 OCR 再释放资源，回收失败置 `cleanup_failed` 并保留设备锁。手动重扫与正式监测、配置写入及相机预览互斥，须确认专属子进程退出后才解锁。桌面退出时等待现场收尾、周期落库和重扫回收，结束 SSE 推送后才进入 HTTP 的 10 秒优雅关闭等待。MVS `Initialize/Finalize` 为进程级全局操作，正式监测启动、运行、停止清理或清理失败时禁止海康调试枚举及两类相机预览。UVC 设备列表可独立枚举。两类预览通过 `RuntimeHost.command_lock`、跨进程 `HardwareOwnershipLock` 和会话租约互斥，切换前释放旧预览，连拍中禁止切换。活动皮带预览刷新设备复用当前 SDK。
 - **位移条带强校验与皮带单机参数原子写入**：横向位移过滤始终启用，强校验 `roi_height >= 32`、`roi_y <= motion_roi_top < motion_roi_bottom <= roi_y + roi_height`、`bottom - top >= 32`，严禁静默截断；调试页按设备范围与步进校验硬件 ROI，按 ROI 范围和最小高度校验软件条带，两者同事务写机台，可单存 ROI 与条带。写固定帧率须先在相同硬件 ROI 下通过读回校验，机台已存 ROI 与实测范围不同时，需确认后将范围与帧率同事务写入。
-- **备用字失效严格以 `reviewed_lines` 为准**：只改/补频率时省略 `reviewed_items`，保留原 `reviewed_lines`。该字段仍为 NULL 时备用字继续有效；人工改字或清空（`'[]'`）均令旧备用字立即失效。
+- **备用字失效严格以 `reviewed_lines` 为准**：只改/补频率时省略 `reviewed_items`，保留已有 `reviewed_lines`。该字段为 NULL 时备用字有效。人工改字、清空（`'[]'`）及重扫写回复核文字均令原 OCR 备用字退出检索。
 - **历史查询统一包含匹配，禁恢复模糊/精确切换**：修改 `_build_text_condition` 须保留三条索引路径（`8/3/2` 输满走 `text_value = ?` 等值、≥3 字走 FTS5 `trigram` + `instr`、1～2 字走 `instr`）；勾选「包含备用字」仅正式字未满足项标 `备用字命中`。
 - **历史页的月库故障边界**：列表按完成时间、周期号倒序在可读月份分页，最多展示前 10000 条，`unavailable_months` 只列出封顶前实际读取失败的月份，机台选项合并可读月库。目标月库全不可读或周期号未找到且有漏查月份时返回 HTTP 503 并指明月份。目录枚举失败、月库版本冲突，以及 SQLite 接口、编程和完整性异常均上抛。独立的当日汇总接口读取目标月库失败也会上抛。
 - **总览的月库故障边界**：统计窗口及今日待复核所需月库读取失败即上抛；仅回查末条记录时，旧月库的文件、I/O、锁或已识别的 WAL 读取故障会告警并中止回查。保留已查实的统计和末条记录，未找到的机台留空。目录枚举、版本及 SQL 程序错误始终上抛。

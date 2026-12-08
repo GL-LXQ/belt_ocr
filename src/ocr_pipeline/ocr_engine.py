@@ -309,11 +309,11 @@ class BeltOCREngine:
                 f"输出 {len(raw_lines_list)} 张"
             )
         return [
-            self._build_result(raw_lines, {**metadata, "source_path": None})
+            self.build_result(raw_lines, {**metadata, "source_path": None})
             for raw_lines, (image, metadata) in zip(raw_lines_list, preprocessed_images)
         ]
 
-    def _build_result(self, raw_lines: list[OCRLine], metadata: dict) -> dict:
+    def build_result(self, raw_lines: list[OCRLine], metadata: dict) -> dict:
         """完成单张图片的文字后处理、分组和结果整理。
 
         Args:

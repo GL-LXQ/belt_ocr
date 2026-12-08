@@ -1900,16 +1900,16 @@ async def test_monitor_stop_during_first_read_discards_cancelled_tail_safely(
     [
         ("初筛无合格图片", (1, 2, 3, 4, 5, 6), False),
         ("无法确定文字方向", (1, 2, 3, 4, 5, 6, 8), False),
-        ("未识别出有效文字", (2, 5, 8), False),
-        ("缺少 8位", (2, 5, 8), False),
-        ("缺少 8位", (2, 5, 8), True),
+        ("未识别出有效文字", (1, 2, 3, 4, 5, 6, 8), False),
+        ("缺少 8位", (1, 2, 3, 4, 5, 6, 8), False),
+        ("缺少 8位", (1, 2, 3, 4, 5, 6, 8), True),
     ],
     ids=["screening", "orientation", "no-text", "missing-eight", "diagnostics"],
 )
-async def test_text_review_saves_subset_and_releases_unused_budget(
+async def test_ocr_review_saves_window_and_det_frames(
     tmp_path, monkeypatch, review_reason, expected_indices, diagnostics_enabled,
 ):
-    """文字复核落盘用精简证据，调试报告开启时仍保留完整原图与初筛明细。"""
+    """OCR 复核落盘保留三秒窗口与送检图，调试报告仍使用全帧。"""
     async with create_runtime(
         tmp_path, monkeypatch, frequency_mode=FrequencyMode.DISABLED, diagnostics_enabled=diagnostics_enabled,
     ) as runtime:

@@ -109,8 +109,9 @@ async def write_machine_capture(
     state = request.app.state
     host = state.runtime_host
     async with host.command_lock:
-        if host.is_active or host.closing:
-            raise ConflictError("监测启动、运行或停止清理中，请等待完全停止后再修改配置。")
+        conflict = host.get_device_conflict("监测启动、运行或停止清理中，请等待完全停止后再修改配置。")
+        if conflict:
+            raise ConflictError(conflict)
         preview = host.belt_camera_debug.get_preview(str(owner))
         update = partial(state.machine_service.update_belt_capture_by_serial, preview.serial, replace_roi=replace_roi)
         saved = await run_belt_operation(
@@ -133,9 +134,10 @@ def create_belt_camera_debug_router() -> APIRouter:
         state = request.app.state
         host = state.runtime_host
         async with host.command_lock:
-            # SDK 初始化和反初始化都必须避开正式监测的整个生命周期。
-            if host.is_active or host.closing:
-                raise ConflictError("监测运行中，请先停止监测")
+            # SDK 初始化和反初始化必须取得空闲设备。
+            conflict = host.get_device_conflict("监测运行中，请先停止监测")
+            if conflict:
+                raise ConflictError(conflict)
             frequency_preview = host.camera_debug.preview
             if frequency_preview is not None:
                 if not frequency_preview.stopped.is_set():
@@ -162,8 +164,9 @@ def create_belt_camera_debug_router() -> APIRouter:
         state = request.app.state
         host = state.runtime_host
         async with host.command_lock:
-            if host.is_active or host.closing:
-                raise ConflictError("监测运行中，请先停止监测")
+            conflict = host.get_device_conflict("监测运行中，请先停止监测")
+            if conflict:
+                raise ConflictError(conflict)
 
             # 从另一类预览切过来时先释放旧设备，连拍期间禁止换相机。
             if host.camera_debug.preview is not None:

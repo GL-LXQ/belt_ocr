@@ -218,7 +218,7 @@ async def serve_backend(options: dict, desktop: bool, output) -> int:
         finally:
             shutdown_waiter.cancel()
             await asyncio.gather(shutdown_waiter, return_exceptions=True)
-        return 2 if application.state.runtime_host.cleanup_failed else 0
+        return 2 if application.state.runtime_host.has_cleanup_failed else 0
     finally:
         # 关闭本次启动时创建的监听套接字。
         listener.close()

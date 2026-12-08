@@ -175,9 +175,10 @@ def create_camera_debug_router() -> APIRouter:
         """
         host = request.app.state.runtime_host
         async with host.command_lock:
-            # 监测占用设备或后台正在退出时拒绝打开预览。
-            if host.is_active or host.closing:
-                raise ConflictError("监测运行中，请先停止监测")
+            # 设备被其他任务占用时拒绝打开预览。
+            conflict = host.get_device_conflict("监测运行中，请先停止监测")
+            if conflict:
+                raise ConflictError(conflict)
 
             # 直接切换设备前归还皮带相机及其进程级 SDK。
             host.belt_camera_debug.assert_switchable()
@@ -326,8 +327,9 @@ def create_camera_debug_router() -> APIRouter:
         state = request.app.state
         host = state.runtime_host
         async with host.command_lock:
-            if host.is_active or host.closing:
-                raise ConflictError("监测启动、运行或停止清理中，请等待完全停止后再修改配置。")
+            conflict = host.get_device_conflict("监测启动、运行或停止清理中，请等待完全停止后再修改配置。")
+            if conflict:
+                raise ConflictError(conflict)
 
             preview = host.camera_debug.get_preview(str(owner))
 
@@ -372,8 +374,9 @@ def create_camera_debug_router() -> APIRouter:
         state = request.app.state
         host = state.runtime_host
         async with host.command_lock:
-            if host.is_active or host.closing:
-                raise ConflictError("监测启动、运行或停止清理中，请等待完全停止后再修改配置。")
+            conflict = host.get_device_conflict("监测启动、运行或停止清理中，请等待完全停止后再修改配置。")
+            if conflict:
+                raise ConflictError(conflict)
 
             preview = host.camera_debug.get_preview(str(owner))
 

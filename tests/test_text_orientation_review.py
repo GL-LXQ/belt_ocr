@@ -627,9 +627,9 @@ def test_final_review_without_serial_preserves_available_text(
         prepare_selection(frames),
     )
 
-    # 两种文字终选复核都只保留进入 DET 的原图。
+    # 两种文字终选复核都保留三秒内的原图。
     assert result.recognized_lines == expected_lines
-    assert result.review_frames == frames[1:3]
+    assert result.review_frames == frames
     assert result.review_reason == expected_reason
 
 
@@ -643,7 +643,7 @@ def test_final_review_without_serial_preserves_available_text(
                 {"blocks": []},
             ],
             "未识别出有效文字；缺少频率",
-            (1, 2),
+            (0, 1, 2, 3, 4),
         ),
         (
             [
@@ -651,7 +651,7 @@ def test_final_review_without_serial_preserves_available_text(
                 {"blocks": [{"lines": [create_ocr_line("BCDEFGHIJ", 0.95, 0)]}]},
             ],
             "缺少 8位；缺少频率",
-            (1, 2),
+            (0, 1, 2, 3, 4),
         ),
         (
             [
@@ -735,6 +735,6 @@ async def test_backup_only_frame_follows_existing_evidence_policy(recognizer, re
     record = CycleRecordRepo(review_runtime.configuration.database_path).get_record("backup-evidence")
     assert json.loads(record["backup_lines"]) == ["BELT0000B"]
     assert bool(record["needs_review"]) == (not with_serial)
-    expected_frames = (frames[1],) if with_serial else frames[1:3]
+    expected_frames = (frames[1],) if with_serial else frames
     directory = Path(record["evidence_directory"])
     assert {path.stem for path in directory.glob("*.jpg")} == {frame.frame_id for frame in expected_frames}

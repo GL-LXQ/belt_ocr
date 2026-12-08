@@ -2,7 +2,7 @@ import { computed, ref, shallowRef, watch, type Ref } from 'vue'
 import { api, errorText } from '../lib/api'
 import { buildOverviewSlots, type OverviewPeriod, type OverviewSummary } from '../lib/overview'
 import type { Snapshot } from '../lib/types'
-import { connection, runtime, snapshotSource } from './useRuntime'
+import { connection, rescanRefreshNeeded, runtime, snapshotSource } from './useRuntime'
 
 function machineConfiguration(snapshot: Snapshot | null) {
   return JSON.stringify(
@@ -104,7 +104,7 @@ export function useOverviewFeed(
         mappingPending = true
       }
       const subscription = snapshotSource === 'subscription'
-      let reload = changed || (subscription && !controller)
+      let reload = changed || (subscription && !controller) || rescanRefreshNeeded(next, previous)
       const live = snapshotSource === 'sse' && connection.value === 'connected'
       if (live || subscription) {
         for (const cycle of next.cycles) {

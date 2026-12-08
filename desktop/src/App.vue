@@ -12,6 +12,7 @@ import {
   runtime,
   applySnapshot,
   monitoringRequestPending,
+  rescanOccupiesDevices,
   controlMonitoring,
 } from './composables/useRuntime'
 import type {
@@ -54,6 +55,7 @@ const monitoringControlDisabled = computed(
   () =>
     !ready.value ||
     monitoringTransition.value ||
+    rescanOccupiesDevices.value ||
     connection.value !== 'connected' ||
     Boolean(runtime.value?.cleanup_failed),
 )
@@ -401,6 +403,7 @@ onBeforeUnmount(() => {
             :loading="startingMonitoring"
             :aria-busy="startingMonitoring"
             :disabled="monitoringControlDisabled"
+            :title="rescanOccupiesDevices ? '重扫尚未完全停止' : undefined"
             @click="requestMonitoring('start')"
           >
             <ElIcon :size="13"><VideoPlay /></ElIcon

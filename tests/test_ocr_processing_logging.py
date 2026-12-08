@@ -203,7 +203,7 @@ def test_ocr_submission_keeps_selected_frame_order_and_identity(monkeypatch):
     )
 
     assert [image[0] for image in submitted_images] == [frame.frame_id for frame in selection]
-    assert result.review_frames == tuple(selection)
+    assert result.review_frames == frames
 
 
 def test_filtered_frame_skips_later_stages(monkeypatch):
@@ -395,12 +395,16 @@ async def test_runtime_logs_counts_and_preserves_review_frames(
     with caplog.at_level(log_level, logger=MachineRuntime.__module__):
         await runtime.run_ocr_pipeline(cycle, frames)
 
-    # 有合格帧时只保留送检帧，否则从延迟到达的首帧起连续保留三秒。
+    # 复核保存延迟到达的首帧起连续三秒的原图，并入跨窗送检帧。
     assert events[0].event_type == EventType.OCR_COMPLETED
     review_frames = events[0].payload.review_frames
     if has_qualified_frames:
         assert len(submitted_frame_ids) == 24
-        assert [frame.frame_id for frame in review_frames] == submitted_frame_ids
+        expected_frames = [
+            frame for index, frame in enumerate(frames, start=1)
+            if index <= 25 or f"capture-1-{index}" in submitted_frame_ids
+        ]
+        assert [frame.camera_frame for frame in review_frames] == expected_frames
         assert "初筛保留：30张，进入OCR：24张，处理耗时合计：" in caplog.text
         assert "OCR开始识别 machine_id=machine-1 cycle_id=cycle-1，图片：24张" in caplog.text
         assert "OCR识别完成，文字：0条，耗时：" in caplog.text

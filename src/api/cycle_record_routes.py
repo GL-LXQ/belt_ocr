@@ -178,6 +178,7 @@ def create_cycle_record_router() -> APIRouter:
             review_input.selected_image_ids,
             reviewed_items=reviewed_items,
             frequency_text=frequency_text,
+            review_baseline=review_input.review_baseline,
         )
         return make_response(Result.ok(result))
 

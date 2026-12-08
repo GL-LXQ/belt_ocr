@@ -61,9 +61,21 @@ export interface RuntimeCycle {
   finish_time: string | null
   errors: string[]
 }
+export interface RescanProgress {
+  status: 'idle' | 'starting' | 'running' | 'stopping' | 'failed' | 'cleanup_failed'
+  total: number
+  processed: number
+  updated: number
+  unchanged: number
+  skipped: number
+  failed: number
+  message: string
+}
 export interface Snapshot {
   abnormal_events_revision?: number
   abnormal_events_latest_id?: number
+  rescan?: RescanProgress
+  rescan_records_revision?: number
   io_status?: 'connected' | 'disconnected' | null
   status: 'stopped' | 'starting' | 'running' | 'stopping' | 'failed'
   running: boolean
@@ -103,6 +115,7 @@ export interface CycleRecord {
   reviewed_at: string | null
   reviewed_lines: string[] | null
   reviewed_items?: ReviewItem[] | null
+  review_baseline?: string
   retained_evidence_filenames?: string[] | null
   evidence_cleanup_pending?: boolean
   evidence_cleanup_failed_count?: number

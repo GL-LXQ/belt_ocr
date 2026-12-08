@@ -15,7 +15,7 @@ import { api, ApiError, errorText } from '../lib/api'
 import type { Machine, MachineDefaults } from '../lib/types'
 import { formatDate } from '../lib/format'
 import { useRequest } from '../composables/useRequest'
-import { runtime } from '../composables/useRuntime'
+import { rescanOccupiesDevices, runtime } from '../composables/useRuntime'
 import StatePanel from '../components/StatePanel.vue'
 const request = useRequest<{ machines: Machine[] }>()
 const { data, loading, error } = request
@@ -120,7 +120,7 @@ const draftFields = Object.keys(newDraft) as (keyof MachineDraft)[]
 const drafts = reactive<Record<string, MachineDraft>>({ new: newDraft })
 const machineBaselines = new Map<number, Machine>()
 const draft = computed(() => drafts[String(editingId.value ?? 'new')])
-const locked = computed(() => Boolean(runtime.value?.running))
+const locked = computed(() => Boolean(runtime.value?.running) || rescanOccupiesDevices.value)
 const editingMachine = computed(() =>
   data.value?.machines.find((machine) => machine.id === editingId.value),
 )
@@ -518,7 +518,7 @@ onActivated(() => {
       type="warning"
       :closable="false"
       show-icon
-      title="监测尚未完全停止，机器信息暂不可修改。"
+      :title="rescanOccupiesDevices ? '重扫尚未完全停止，机器信息暂不可修改。' : '监测尚未完全停止，机器信息暂不可修改。'"
     />
     <ElAlert
       v-if="notice"

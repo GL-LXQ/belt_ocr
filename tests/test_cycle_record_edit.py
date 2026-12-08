@@ -3,8 +3,10 @@
 import json
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -14,8 +16,9 @@ from src.api.app import create_app
 from src.config_util import AppConfig, read_configuration_settings
 from src.database import Database
 from src.evidence_storage import FREQUENCY_IMAGE_PATH
-from src.exceptions import CommitIntegrityConflictError
+from src.exceptions import CommitIntegrityConflictError, HistoryReadError, MonthSchemaError
 from src.repo.cycle_record_repo import CycleRecord
+from src.repo.sqlite_config import DATABASE_WRITE_LOCK
 from src.service.cycle_record_service import CycleRecordService
 from src.service.evidence_service import EvidenceService
 
@@ -61,6 +64,8 @@ def insert_cycle(
     backup_lines: tuple[str, ...] = (),
     frequency: float | None = 133.0,
     pending: bool = False,
+    finish_time: str = "2026-10-10T00:00:01+00:00",
+    review_reason: str = "请复核",
 ) -> CycleRecord:
     """写入一条带皮带图和表屏图的周期记录。"""
     directory = database.config.evidence_directory / cycle_id
@@ -71,19 +76,187 @@ def insert_cycle(
     cycle = CycleRecord(
         machine_id="1",
         cycle_id=cycle_id,
-        start_time="2026-10-10T00:00:00+00:00",
-        finish_time="2026-10-10T00:00:01+00:00",
+        start_time=(datetime.fromisoformat(finish_time) - timedelta(seconds=1)).isoformat(),
+        finish_time=finish_time,
         recognized_lines=lines,
         backup_lines=backup_lines,
         final_frequency_hz=frequency,
         measurement_frequencies=(),
         evidence_directory=directory,
         needs_review=pending,
-        review_reason="请复核" if pending else None,
+        review_reason=review_reason if pending else None,
         frequency_image_path=FREQUENCY_IMAGE_PATH,
     )
     database.write_cycle_record(cycle)
     return cycle
+
+
+@pytest.mark.parametrize(("frequency", "reason", "status"), [
+    (133.0, "缺少 8位", "reviewed"),
+    (None, "缺少 8位", "pending"),
+    (133.0, "缺少 8位；缺少频率", "pending"),
+])
+def test_rescan_reuses_reviewed_text_index_and_preserves_original_cycle(edit_api, frequency, reason, status):
+    client, database = edit_api
+    cycle = insert_cycle(
+        database, "cycle-rescan", frequency=frequency, pending=True, review_reason=reason,
+        backup_lines=("BACKUPTEXT", "2345678A"),
+    )
+    service = CycleRecordService(database.cycle_record_repo)
+    month_path = database.cycle_record_repo.find_record_month(cycle.cycle_id)
+    path = f"records/{cycle.cycle_id}"
+    before = client.get(path).json()["data"]["record"]
+    items = [make_item("long", "RESCANNED01"), make_item("8", "9876543B")]
+    assert service.save_rescan_result(cycle.cycle_id, month_path, items, threading.Event())
+    assert not service.save_rescan_result(
+        cycle.cycle_id, month_path, [make_item("8", "2222222B")], threading.Event(),
+    )
+
+    # 采集原值仍参与幂等校验，只用重扫文字更新 FTS5 和状态。
+    database.write_cycle_record(cycle)
+    record = client.get(path).json()["data"]["record"]
+    assert record["recognized_lines"] == list(cycle.recognized_lines)
+    assert record["review_reason"] == reason
+    assert record["reviewed_items"] == items
+    assert record["review_baseline"] != before["review_baseline"]
+    assert (record["reviewed_at"] is not None) == (status == "reviewed")
+    assert record["needs_review"] is True
+    assert record["retained_evidence_filenames"] is None
+    assert not record["evidence_cleanup_pending"]
+    assert client.get(path + "/evidence").json()["data"]["count"] == 2
+    formal_match = client.get("records", params={"text_query": "CANNED", "review_status": status})
+    backup_match = client.get("records", params={"text_query": "BACKUP", "include_backup_text": True})
+    assert formal_match.json()["data"]["total"] == 1
+    assert backup_match.json()["data"]["total"] == 0
+
+    # 旧草稿不能覆盖重扫，重新读取后仅补频会保留已写回的文字。
+    payload = {
+        "review_baseline": before["review_baseline"],
+        "selected_image_ids": [
+            EvidenceService.build_image_id(cycle.cycle_id, name) for name in ("keep.jpg", "extra.jpg")
+        ],
+        "reviewed_frequency_hz": "135.5",
+    }
+    stale_review = client.post(path + "/review", json=payload)
+    assert stale_review.status_code == 409
+    assert stale_review.json()["data"]["field"] == "review_baseline"
+    cleanup = client.post(path + "/review/cleanup")
+    assert cleanup.status_code == 200
+    assert cleanup.json()["data"]["deleted_count"] == 0
+    assert (cycle.evidence_directory / "extra.jpg").is_file()
+    if status == "pending":
+        payload["review_baseline"] = record["review_baseline"]
+        assert client.post(path + "/review", json=payload).status_code == 200
+        closed = client.get(path).json()["data"]["record"]
+        assert closed["reviewed_items"] == items
+        assert closed["final_frequency_hz"] == 135.5
+        assert closed["reviewed_at"] is not None
+
+
+def test_rescan_candidates_filter_time_and_pending_ocr_reason(edit_api):
+    _, database = edit_api
+    service = CycleRecordService(database.cycle_record_repo)
+    now = datetime.now(timezone.utc)
+    cases = (
+        ("screening", "初筛无合格图片", 1),
+        ("direction", "无法确定文字方向；缺少频率", 2),
+        ("blank", "未识别出有效文字", 3),
+        ("serial", "缺少 8位", 4),
+        ("frequency", "缺少频率", 5),
+        ("already-rescanned", "缺少 8位", 6),
+        ("already-reviewed", "缺少 8位", 7),
+        ("past-window", "缺少 8位", 31),
+        ("in-future", "缺少 8位", -1),
+    )
+    for cycle_id, reason, age in cases:
+        insert_cycle(
+            database, cycle_id, pending=True, frequency=None, review_reason=reason,
+            finish_time=(now - timedelta(days=age)).isoformat(),
+        )
+    repo = database.cycle_record_repo
+    rescan_path = repo.find_record_month("already-rescanned")
+    assert service.save_rescan_result("already-rescanned", rescan_path, [make_item("8", "1234567A")], threading.Event())
+    assert repo.complete_review("already-reviewed", now.isoformat(), None, '["keep.jpg"]')
+    candidates = service.list_rescan_candidates()
+    assert [cycle_id for _, cycle_id in candidates] == ["screening", "direction", "blank", "serial"]
+
+
+@pytest.mark.parametrize("incompatible", [False, True])
+def test_rescan_scan_reports_specific_unreadable_month(edit_api, incompatible):
+    _, database = edit_api
+    service = CycleRecordService(database.cycle_record_repo)
+    cycle = insert_cycle(
+        database, "cycle-rescan", pending=True, review_reason="缺少 8位",
+        finish_time=(datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+    )
+    month_path = database.cycle_record_repo.find_record_month(cycle.cycle_id)
+    if incompatible:
+        with closing(sqlite3.connect(month_path)) as connection, connection:
+            connection.execute("PRAGMA user_version = 1")
+    else:
+        month_path.write_bytes(b"corrupt sqlite file")
+
+    with pytest.raises(MonthSchemaError if incompatible else HistoryReadError, match=month_path.stem):
+        service.list_rescan_candidates()
+
+
+def test_rescan_does_not_write_cancelled_or_manually_closed_cycle(edit_api):
+    _, database = edit_api
+    repo = database.cycle_record_repo
+    service = CycleRecordService(repo)
+    cycle = insert_cycle(database, "cycle-rescan", pending=True, review_reason="缺少 8位")
+    month_path = repo.find_record_month(cycle.cycle_id)
+    stop_requested = threading.Event()
+    writing_started = threading.Event()
+    items = [make_item("8", "9876543B")]
+
+    def save_after_lock():
+        writing_started.set()
+        return service.save_rescan_result(cycle.cycle_id, month_path, items, stop_requested)
+
+    with ThreadPoolExecutor() as executor:
+        with DATABASE_WRITE_LOCK:
+            completion = executor.submit(save_after_lock)
+            assert writing_started.wait(3)
+            stop_requested.set()
+        assert not completion.result(timeout=3)
+    assert repo.get_record(cycle.cycle_id)["reviewed_lines"] is None
+    stop_requested.clear()
+
+    # 人工结案先完成时，重扫的条件更新保持人工结果和证据状态。
+    manual = '[{"category":"8","text":"5555555C"}]'
+    assert repo.complete_review(cycle.cycle_id, cycle.finish_time, manual, '["keep.jpg"]')
+    assert not service.save_rescan_result(cycle.cycle_id, month_path, items, stop_requested)
+    assert repo.get_record(cycle.cycle_id)["reviewed_lines"] == manual
+
+
+def test_manual_review_compares_baseline_inside_write_transaction(edit_api, monkeypatch):
+    client, database = edit_api
+    repo = database.cycle_record_repo
+    cycle = insert_cycle(database, "cycle-rescan", pending=True, frequency=None, review_reason="缺少 8位；缺少频率")
+    service = CycleRecordService(repo)
+    month_path = repo.find_record_month(cycle.cycle_id)
+    path = f"records/{cycle.cycle_id}"
+    baseline = client.get(path).json()["data"]["record"]["review_baseline"]
+    validate_images = EvidenceService.validate_selected_images
+
+    def rescan_after_read(evidence_service, cycle_id, image_ids):
+        filenames = validate_images(evidence_service, cycle_id, image_ids)
+        assert service.save_rescan_result(cycle_id, month_path, [make_item("8", "9876543B")], threading.Event())
+        return filenames
+
+    monkeypatch.setattr(EvidenceService, "validate_selected_images", rescan_after_read)
+    response = client.post(path + "/review", json={
+        "review_baseline": baseline,
+        "reviewed_items": [make_item("8", "1111111A")],
+        "selected_image_ids": [EvidenceService.build_image_id(cycle.cycle_id, "keep.jpg")],
+    })
+    assert response.status_code == 409
+    assert response.json()["data"]["field"] == "review_baseline"
+    record = client.get(path).json()["data"]["record"]
+    assert record["reviewed_lines"] == ["9876543B"]
+    assert record["reviewed_at"] is None
+    assert (cycle.evidence_directory / "extra.jpg").is_file()
 
 
 @pytest.mark.parametrize("reviewed", [False, True])

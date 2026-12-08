@@ -153,6 +153,7 @@ class ReviewInput(FrequencyInput):
     edited_text: str | None = Field(default=None, max_length=20000)
     reviewed_items: list[ReviewItem] | None = None
     selected_image_ids: list[str]
+    review_baseline: str | None = None
 
     @model_validator(mode="after")
     def validate_review_format(self) -> "ReviewInput":
@@ -265,6 +266,19 @@ class RuntimeCycle(BaseModel):
     errors: list[str]
 
 
+class RuntimeRescan(BaseModel):
+    """发布一批历史重扫的进度和终态提示。"""
+
+    status: Literal["idle", "starting", "running", "stopping", "failed", "cleanup_failed"] = "idle"
+    message: str = ""
+    total: int = Field(default=0, ge=0)
+    processed: int = Field(default=0, ge=0)
+    updated: int = Field(default=0, ge=0)
+    unchanged: int = Field(default=0, ge=0)
+    skipped: int = Field(default=0, ge=0)
+    failed: int = Field(default=0, ge=0)
+
+
 class RuntimeSnapshot(BaseModel):
     """定义 HTTP 和每次 SSE 事件共用的完整恢复快照。"""
 
@@ -278,5 +292,7 @@ class RuntimeSnapshot(BaseModel):
     sequence: int = Field(ge=0)
     abnormal_events_revision: int = Field(default=0, ge=0)
     abnormal_events_latest_id: int = Field(default=0, ge=0)
+    rescan: RuntimeRescan = Field(default_factory=RuntimeRescan)
+    rescan_records_revision: int = Field(default=0, ge=0)
     machines: list[RuntimeMachine]
     cycles: list[RuntimeCycle]

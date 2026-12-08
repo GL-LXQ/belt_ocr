@@ -18,6 +18,7 @@ from src.debug.cycle_debug_collectors import (
 )
 from ..config import OCRConfig
 from ..group_orientation import determine_group_orientation
+from ..image_filters import EDGE_RATIO, MIN_EDGE_WIDTH
 from ..second_detection_box_merge import is_valid_detection_box, merge_second_detection_boxes
 from ..second_detection_box_split import split_vertical_merged_boxes
 from ..second_detection_image import prepare_second_detection_image
@@ -366,12 +367,13 @@ class PaddleOCRBackend:
                 })
         return groups
 
-    def _plan_detection_crops(self, polygons: list[np.ndarray], width: int) -> dict:
+    def _plan_detection_crops(self, polygons: list[np.ndarray], width: int, *, for_rescan: bool = False) -> dict:
         """按横向间距生成两层文字组和完整高度裁剪计划。
 
         Args:
             polygons: 第一次检测返回的全部四边形。
             width: 当前增强图宽度。
+            for_rescan: 重扫时跳过贴边帧和一检零框帧的二检裁剪。
 
         Returns:
             dict: 两层分组、有效裁剪范围、原始框索引及完整图兜底原因。
@@ -418,6 +420,12 @@ class PaddleOCRBackend:
             retained_groups, self._det_crop_group_gap_px
         )
 
+        # 重扫只看宽高达标组的原始边界，任一组贴边时整帧不生成裁剪图。
+        if for_rescan:
+            edge_width = max(MIN_EDGE_WIDTH, round(width * EDGE_RATIO))
+            if any(group["x_min"] < edge_width or group["x_max"] > width - edge_width for group in retained_groups):
+                crop_groups = []
+
         # 按边距扩充最终裁剪组，并截断到图片有效横向范围。
         crops = []
         for group in crop_groups:
@@ -431,9 +439,9 @@ class PaddleOCRBackend:
                 "first_box_indices": list(group["first_box_indices"]),
             })
 
-        # 首次零框时保留完整增强图进入第二次检测。
+        # 在线流程一检零框时保留完整增强图进入第二次检测。
         fallback_reason = None
-        if not polygons:
+        if not polygons and not for_rescan:
             fallback_reason = "第一次 DET 未返回文字框"
             crops.append({
                 "crop_x1": 0,
@@ -464,6 +472,8 @@ class PaddleOCRBackend:
         batch_start: int,
         diagnostic_callback: Callable[[dict], None] | None,
         timing: dict | None = None,
+        *,
+        for_rescan: bool = False,
     ) -> dict:
         """执行一批第一次 DET，保存原始框和裁剪计划。
 
@@ -472,6 +482,7 @@ class PaddleOCRBackend:
             batch_start: 当前批次在周期内的起始图片索引。
             diagnostic_callback: 可选逐阶段诊断回调。
             timing: 接收本批首次结果返回及最终文字区域就绪时间。
+            for_rescan: 是否应用重扫专用的一检裁剪规则。
 
         Returns:
             dict: 当前批次的原始框及逐图裁剪计划。
@@ -492,7 +503,7 @@ class PaddleOCRBackend:
         plans = []
         for image_index, (image, polygons) in enumerate(zip(images, polygons_by_image)):
             cycle_image_index = batch_start + image_index
-            plan = self._plan_detection_crops(polygons, image.shape[1])
+            plan = self._plan_detection_crops(polygons, image.shape[1], for_rescan=for_rescan)
             plans.append(plan)
 
             # 为每张裁剪图保留原图索引和实际宽高。
@@ -747,6 +758,55 @@ class PaddleOCRBackend:
             recognized.append((str(text), float(score)))
         return recognized
 
+    def detect_rescan_batch(self, images: list[np.ndarray]) -> list[tuple[list[np.ndarray], dict]]:
+        """对已按识别方向准备的增强图一检，仅为有有效组且未贴边的帧生成二检裁剪。
+
+        Args:
+            images: 一个方向的一批增强图。
+
+        Returns:
+            逐图原始框与裁剪计划，未对文字组判向。
+        """
+        prepared = self._prepare_detection_batch(images, 0, None, for_rescan=True)
+        return list(zip(prepared["polygons_by_image"], prepared["plans"]))
+
+    def recognize_rescan_batch(
+        self, images: list[np.ndarray], detection_plans: list[tuple[list[np.ndarray], dict]],
+    ) -> list[list[OCRLine]]:
+        """按已有一检计划重检并识别，图片已经旋转到待测试方向。
+
+        Args:
+            images: 对应一检计划的增强图。
+            detection_plans: 当前方向逐图的一检框和裁剪计划。
+
+        Returns:
+            按输入顺序返回的逐图文字行。
+        """
+        prepared = {
+            "polygons_by_image": [polygons for polygons, _ in detection_plans],
+            "plans": [plan for _, plan in detection_plans],
+        }
+        regions = self._detect_crop_regions(images, 0, prepared, 0)
+        output = [[] for _ in images]
+        self._append_recognized_lines(output, regions)
+        return output
+
+    def _append_recognized_lines(
+        self, output: list[list[OCRLine]], regions: list[TextRegion], timing: dict | None = None,
+    ) -> None:
+        """识别二检裁剪行，将文字与坐标添入对应图片结果。"""
+        for region, (text, score) in zip(regions, self._recognize_regions(regions, timing)):
+            output[region.image_index].append(OCRLine(
+                text=text,
+                bbox=[
+                    int(np.min(region.polygon[:, 0])),
+                    int(np.min(region.polygon[:, 1])),
+                    int(np.max(region.polygon[:, 0])),
+                    int(np.max(region.polygon[:, 1])),
+                ],
+                confidence=score,
+            ))
+
     def predict_cycle(
         self,
         images: list[np.ndarray],
@@ -854,18 +914,7 @@ class PaddleOCRBackend:
                 batch_start = prepared["batch_start"]
                 regions = prepared["regions"]
                 started_at = perf_counter()
-                recognized = self._recognize_regions(regions, cycle_timing)
-                for region, (text, score) in zip(regions, recognized):
-                    output[region.image_index].append(OCRLine(
-                        text=text,
-                        bbox=[
-                            int(np.min(region.polygon[:, 0])),
-                            int(np.min(region.polygon[:, 1])),
-                            int(np.max(region.polygon[:, 0])),
-                            int(np.max(region.polygon[:, 1])),
-                        ],
-                        confidence=score,
-                    ))
+                self._append_recognized_lines(output, regions, cycle_timing)
 
                 # 交付实际执行 REC 的批次及逐图文字行。
                 if diagnostic_callback is not None and regions:

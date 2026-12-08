@@ -269,6 +269,38 @@ describe('真实数据总览', () => {
     expect(wrapper.get('[data-metric="cycles"] .metric-value').text()).toBe('12')
   })
 
+  it('重扫写回和结束刷新今日待复核且不触发抛带', async () => {
+    const { handle } = stubEngine()
+    const data = overviewFixture()
+    data.today_pending_review_count = 3
+    const fetch = setupApi(() => data)
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    const rescan = {
+      status: 'running' as const,
+      total: 2,
+      processed: 1,
+      updated: 1,
+      unchanged: 0,
+      skipped: 0,
+      failed: 0,
+      message: '',
+    }
+    data.today_pending_review_count = 2
+    applySnapshot({ ...overviewSnapshot(), rescan, rescan_records_revision: 1 }, false, 'sse')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="overview-pending-review"]').text()).toContain('2 条')
+    applySnapshot(
+      { ...overviewSnapshot(), rescan: { ...rescan, status: 'idle' }, rescan_records_revision: 1 },
+      false,
+      'sse',
+    )
+    await flushPromises()
+    expect(fetch).toHaveBeenCalledTimes(3)
+    expect(handle.showCommit).not.toHaveBeenCalled()
+    expect(handle.sweepOcr).not.toHaveBeenCalled()
+  })
+
   it('工位表由 SSE 配置变化触发重读，单纯相机断线只更新状态', async () => {
     const fetch = setupApi()
     wrapper = mount(OverviewView)

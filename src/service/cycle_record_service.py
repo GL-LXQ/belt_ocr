@@ -24,6 +24,8 @@ from src.repo.sqlite_config import DATABASE_WRITE_LOCK
 
 ALPHANUMERIC_PATTERN = re.compile(r"^[A-Za-z0-9]+$")
 WHITESPACE_PATTERN = re.compile(r"\s+")
+RESCAN_REVIEW_REASONS = frozenset({"初筛无合格图片", "无法确定文字方向", "未识别出有效文字", "缺少 8位"})
+REVIEW_BASELINE_CHANGED = "复核结果已更新，请重新读取后提交。"
 logger = logging.getLogger(__name__)
 
 OverviewPeriod = Literal["today", "week", "month"]
@@ -638,11 +640,12 @@ class CycleRecordService:
             "record": record,
         }
 
-    def get_record(self, cycle_id: str) -> dict[str, dict | None]:
+    def get_record(self, cycle_id: str, *, month_path: Path | None = None) -> dict[str, dict | None]:
         """按原始周期编号精确读取周期记录并转换详情字段。
 
         Args:
             cycle_id: 原样匹配的周期编号，不清理首尾空白。
+            month_path: 已定位的月库路径，省略时跨月定位。
 
         Returns:
             返回示例：
@@ -670,12 +673,52 @@ class CycleRecordService:
                 }
         """
         # 查询详情并转换存储格式。
-        record = self.cycle_record_repo.get_record(cycle_id)
+        record = self.cycle_record_repo.get_record(cycle_id, month_path=month_path)
         if record is not None:
+            record["review_baseline"] = record["reviewed_lines"] if record["reviewed_lines"] is not None else "null"
             self.decode_record_fields(record)
         return {
             "record": record,
         }
+
+    def list_rescan_candidates(self, stop_requested: Event | None = None) -> list[tuple[Path, str]]:
+        """查找最近 30 天因 OCR 待复核且未保存过复核文字的周期。
+
+        Args:
+            stop_requested: 扫描期间的任务停止信号。
+
+        Returns:
+            按周期结束时间倒序排列的月库路径和周期编号。
+        """
+        end_time = datetime.now(timezone.utc)
+        start_time = end_time - timedelta(days=30)
+        return [
+            (month_path, cycle_id)
+            for month_path, cycle_id, review_reason in self.cycle_record_repo.iter_rescan_candidates(
+                start_time.isoformat(), end_time.isoformat(), stop_requested if stop_requested is not None else Event(),
+            )
+            if not RESCAN_REVIEW_REASONS.isdisjoint(review_reason.split("；"))
+        ]
+
+    def save_rescan_result(
+        self, cycle_id: str, month_path: Path, items: list[dict[str, str]], stop_requested: Event,
+    ) -> bool:
+        """保存重扫终选的正式文字，并在频率齐备时结案。
+
+        Args:
+            cycle_id: 候选周期编号。
+            month_path: 扫描定位的月库路径。
+            items: OCR 已终选的分类文字。
+            stop_requested: 已取消的周期不再写入。
+
+        Returns:
+            是否在人工提交前写入了结果。
+        """
+        reviewed_lines = json.dumps(items, ensure_ascii=False)
+        with DATABASE_WRITE_LOCK:
+            return self.cycle_record_repo.save_rescan_result(
+                cycle_id, month_path, reviewed_lines, datetime.now(timezone.utc).isoformat(), stop_requested,
+            )
 
     def complete_review(
         self,
@@ -685,6 +728,7 @@ class CycleRecordService:
         *,
         reviewed_items: list[dict[str, str]] | None = None,
         frequency_text: str | None = None,
+        review_baseline: str | None = None,
     ) -> dict[str, int | bool]:
         """确认文字并保存留存图片，提交成功后清理未选图片。
 
@@ -694,6 +738,7 @@ class CycleRecordService:
             selected_image_ids: 前端选择保留的证据图片编号。
             reviewed_items: 新版逐条提交的类别和文字；None 表示使用旧版纯文本。
             frequency_text: 人工频率原文，空字符串表示清空，省略时保持原值。
+            review_baseline: 读取详情时返回的复核文字基线，省略兼容旧请求。
 
         Returns:
             dict  # 包含留存数量、删除数量和清理失败状态
@@ -705,13 +750,15 @@ class CycleRecordService:
         record = self.get_record(cycle_id)["record"]
         if record is None:
             raise NotFoundError("周期记录不存在。")
+        if review_baseline is not None and review_baseline != record["review_baseline"]:
+            raise ConflictError(REVIEW_BASELINE_CHANGED, field="review_baseline")
         if not record["needs_review"] or record["reviewed_at"] is not None:
             raise ConflictError("该记录已完成复核。", data=True)
 
         # 只有请求包含频率时才准备修订。
         frequency = self.prepare_frequency_revision(frequency_text) if frequency_text is not None else None
 
-        # 未提交人工文字时保持复核文字为空。
+        # 省略文字时保留当前复核文字，包括重扫先写入的结果。
         reviewed_lines = None
 
         # 新版按输入类别校验并保存分类结果。
@@ -758,14 +805,17 @@ class CycleRecordService:
                         reviewed_lines,
                         retained_json,
                         frequency,
+                        review_baseline=review_baseline,
                     )
             else:
                 updated = database.complete_cycle_review(
-                    cycle_id, reviewed_at, reviewed_lines, retained_json, frequency,
+                    cycle_id, reviewed_at, reviewed_lines, retained_json, frequency, review_baseline=review_baseline,
                 )
 
             # 只有本次提交成功才清理未选择的图片。
             if not updated:
+                if review_baseline is not None:
+                    raise ConflictError(REVIEW_BASELINE_CHANGED, field="review_baseline")
                 raise ConflictError("该记录已完成复核。", data=True)
             cleanup_result = evidence_service.cleanup_unretained_images(cycle_id)
         return {
@@ -891,7 +941,12 @@ class CycleRecordService:
         from src.service.evidence_service import EvidenceService
 
         with self._get_cleanup_lock(cycle_id):
-            return EvidenceService(self).cleanup_unretained_images(cycle_id)
+            record = self.get_record(cycle_id)["record"]
+            if record is None:
+                raise NotFoundError("周期记录不存在。")
+            if not record["evidence_cleanup_pending"]:
+                return {"deleted_count": 0, "failed_count": 0, "cleanup_pending": False}
+            return EvidenceService(self).cleanup_unretained_images(cycle_id, record=record)
 
     def _get_cleanup_lock(self, cycle_id: str) -> LockType:
         """取得周期专用锁，最后一个使用者离开后自动移除。"""

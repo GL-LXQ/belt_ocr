@@ -7,18 +7,23 @@ import multiprocessing
 import os
 import threading
 import time
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .ocr_worker import run_ocr_worker
-from src.exceptions import OcrAbortedError, OcrProcessError
+from src.exceptions import ConflictError, ForbiddenError, NotFoundError, OcrAbortedError, OcrProcessError
 from src.logging_config import format_exception_traceback
 
 
 logger = logging.getLogger(__name__)
 INITIALIZATION_TIMEOUT_SECONDS = 180.0
 CLEANUP_TIMEOUT_SECONDS = 5.0
+
+
+class RescanImageError(RuntimeError):
+    """单个周期的证据图片读取或解码失败。"""
 
 
 @dataclass
@@ -349,12 +354,12 @@ class OcrProcess:
 
     @contextmanager
     def request(self, machine_id, cycle_id, timeout_seconds):
-        """在执行 OCR 前保存本轮周期编号和整轮执行截止时间。
+        """在执行 OCR 前登记周期编号和初始截止时间。
 
         Args:
             machine_id: 源机器编号。
             cycle_id: 源周期编号。
-            timeout_seconds: 整轮执行期限。
+            timeout_seconds: 当前请求的初始执行期限。
 
         Returns:
             None  # 上下文内仅允许提交当前周期的图片
@@ -511,6 +516,103 @@ class OcrProcess:
                     "request_id": request_id,
                 },
             )
+
+    def rescan_cycle(
+        self,
+        machine_id: str,
+        cycle_id: str,
+        frame_count: int,
+        read_frame: Callable[[int], bytes],
+        timeout_seconds: float,
+    ) -> tuple[str, ...]:
+        """共用一个 IPC 请求，按批限时执行双方向重扫。
+
+        Args:
+            machine_id: 周期所属机台编号。
+            cycle_id: 周期编号。
+            frame_count: 按采集顺序排列的皮带原图总数。
+            read_frame: 通过授权证据入口按索引读取一张原图字节的函数。
+            timeout_seconds: 每批读图、双向处理及末批终选的执行期限。
+
+        Returns:
+            胜出方向的正式文字。同分或结果不完整时返回空元组。
+        """
+        with self.request(machine_id, cycle_id, timeout_seconds):
+            with self._lock:
+                if not self._ready:
+                    raise RuntimeError("OCR 必须先初始化")
+                request_id = self._request_id
+                self._communication_finished.clear()
+            try:
+                self._connection.send(("rescan", request_id, cycle_id, frame_count))
+                for start in range(0, frame_count, self.image_batch_size):
+                    end = min(start + self.image_batch_size, frame_count)
+                    self._send_rescan_frames(request_id, range(start, end), read_frame)
+                    if end < frame_count:
+                        if self._read_rescan_reply(request_id, "rescan_batch_done") != end:
+                            raise OcrProcessError("OCR 重扫批次确认数量不匹配")
+
+                        # 迟到的确认不能延长已过期的批次，末批沿用期限完成终选。
+                        with self._lock:
+                            self._raise_if_unavailable()
+                            self._check_deadline()
+                            self._deadline = time.monotonic() + timeout_seconds
+                            self._wake.set()
+                texts = self._read_rescan_reply(request_id, "rescan_complete")
+            except RescanImageError:
+                self._finish_rescan_request()
+                raise
+            except OcrAbortedError:
+                raise
+            except Exception as error:
+                self._report_failure(error)
+                self._raise_if_unavailable()
+                raise
+            else:
+                self._finish_rescan_request()
+                return texts
+            finally:
+                self._communication_finished.set()
+                self._wake.set()
+
+    def _send_rescan_frames(self, request_id: int, indices: Iterable[int], read_frame: Callable[[int], bytes]) -> None:
+        """装满一批后再发送，读图失败时通知子进程放弃当前周期。"""
+        batch = []
+        try:
+            for index in indices:
+                with self._lock:
+                    self._raise_if_unavailable()
+                    self._check_deadline()
+                batch.append(read_frame(index))
+        except (OSError, NotFoundError, ForbiddenError, ConflictError, RescanImageError) as error:
+            self._connection.send(None)
+            self._read_rescan_reply(request_id, "rescan_cancelled")
+            raise RescanImageError(f"第 {index + 1} 张证据图片读取失败：{error}") from error
+        self._connection.send(tuple(batch))
+
+    def _read_rescan_reply(self, request_id, expected):
+        """区分证据解码错误、正常批次应答和应终止任务的 OCR 故障。"""
+        message = self._receive_worker_message(request_id=request_id)
+        self._raise_worker_failure(message, request_id=request_id, phase="execution")
+        if not isinstance(message, tuple) or len(message) != 3 or message[1] != request_id:
+            raise OcrProcessError("OCR 重扫返回请求身份或格式不匹配")
+        event, _, payload = message
+        if event == "rescan_image_error":
+            raise RescanImageError(payload)
+        if event != expected:
+            raise OcrProcessError(f"OCR 重扫应答阶段不匹配：{event}")
+        return payload
+
+    def _finish_rescan_request(self) -> None:
+        """子进程确认当前周期结束后恢复空闲状态。"""
+        with self._lock:
+            self._check_deadline()
+            self._raise_if_unavailable()
+            self._request_active = False
+            self._deadline = None
+            self._phase = "idle"
+            self._machine_id = None
+            self._cycle_id = None
 
     def _raise_worker_failure(self, message, *, request_id, phase):
         """校验 worker 错误响应并分离简短异常说明和完整堆栈。

@@ -25,7 +25,7 @@ import {
 } from '@element-plus/icons-vue'
 import { api, ApiError, errorText } from '../lib/api'
 import type { Configuration } from '../lib/types'
-import { runtime } from '../composables/useRuntime'
+import { rescanOccupiesDevices, runtime } from '../composables/useRuntime'
 import StatePanel from '../components/StatePanel.vue'
 
 interface ConfigField {
@@ -349,7 +349,12 @@ let loadController: AbortController | null = null
 let scrollFrame: number | null = null
 
 const dirty = computed(() => JSON.stringify(draft.value) !== baseline.value)
-const locked = computed(() => Boolean(runtime.value?.running))
+const locked = computed(() => Boolean(runtime.value?.running) || rescanOccupiesDevices.value)
+const lockedMessage = computed(() =>
+  rescanOccupiesDevices.value
+    ? '重扫尚未完全停止，暂不能保存配置，已有草稿会保留。'
+    : '监测运行期间不能保存配置。请先停止监测，已有草稿会保留。',
+)
 
 // 统计已修改的字段键，用于输入框高亮和左侧目录提示。
 const dirtyFieldKeys = computed(() => {
@@ -782,7 +787,7 @@ onActivated(() => {
           type="warning"
           :closable="false"
           show-icon
-          title="监测运行期间不能保存配置。请先停止监测，已有草稿会保留。"
+          :title="lockedMessage"
         />
       </div>
       <StatePanel :loading="loading" :error="error" @retry="load" />
@@ -846,7 +851,7 @@ onActivated(() => {
           type="warning"
           :closable="false"
           show-icon
-          title="监测运行期间不能保存配置。请先停止监测，已有草稿会保留。"
+          :title="lockedMessage"
         />
         <ElAlert v-if="invalidFields.length" type="warning" :closable="false" show-icon>
           配置包含需要修正的非有限数值：<span v-for="item in invalidFields" :key="item.field"

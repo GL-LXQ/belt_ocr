@@ -624,10 +624,10 @@ class TextRecognizer:
         # 终选只关联胜出文字的证据帧。
         result = self.generate_final_text_and_images(frame_results, result_frames, ocr_debug=ocr_debug)
 
-        # 文字终选需要复核时，只保留实际进入 DET 的原图。
+        # 所有 OCR 复核均保留首帧三秒内的原图，以及跨窗的 DET 帧。
         if result.review_reason:
             logger.debug("文字终选需要人工复核：%s", result.review_reason, extra={"cycle_id": cycle_id})
-            return replace(result, review_frames=result_frames)
+            return replace(result, review_frames=_select_review_frames(cycle_frames, result_frames))
         return result
 
     def _filter_frame_for_ocr(
@@ -1063,12 +1063,33 @@ class TextRecognizer:
         Returns:
             正式文字、逐条置信度与证据帧、备用检索文字和 OCR 复核原因。
         """
-        # 按来源帧编号索引证据图片。
+        # 按正式字的实际来源帧索引证据图片。
+        result = self.select_cycle_text(frame_results, self.final_text_min_confidence, ocr_debug=ocr_debug)
         frames_by_id = {frame.frame_id: frame for frame in frames}
+        evidence_ids = dict.fromkeys(frame_id for sources in result.line_frame_ids for frame_id in sources)
+        return replace(result, selected_frames=tuple(frames_by_id[frame_id] for frame_id in evidence_ids))
+
+    @classmethod
+    def select_cycle_text(
+        cls,
+        frame_results: list[dict],
+        minimum_confidence: float,
+        *,
+        ocr_debug: dict | None = None,
+    ) -> OCRResult:
+        """按同图归列及整轮得票选出正式和备用文字，并记录正式字总票数。
+
+        Args:
+            frame_results: 按帧序提供的 OCR blocks 和帧编号。
+            minimum_confidence: 现有 OCR 终选置信度门槛。
+            ocr_debug: 可选逐帧诊断输出。
+
+        Returns:
+            含文字、票数、置信度和来源编号的结果，由在线调用方关联内存证据帧。
+        """
         votes_by_text: dict[str, list[dict]] = defaultdict(list)
 
         # 使用统一置信度和各类别的格式门槛。
-        minimum_confidence = self.final_text_min_confidence
         text_patterns = {
             "3 位": r"[0-9]{3}",
             "2 位": r"[0-9]{2}",
@@ -1150,7 +1171,7 @@ class TextRecognizer:
                     debug_entry_by_candidate[id(candidate)] = debug_entry
 
             # 将各列保留的行加入全周期候选，并同步调试状态。
-            retained_candidates = self._select_frame_text_lines(
+            retained_candidates = cls._select_frame_text_lines(
                 qualified_lines,
                 debug_entry_by_candidate=debug_entry_by_candidate if ocr_debug is not None else None,
             )
@@ -1206,14 +1227,14 @@ class TextRecognizer:
             )
 
         # 仅正式文字关联证据帧。
-        evidence_ids = dict.fromkeys(line["frame_id"] for line in selected_candidates)
         return OCRResult(
             recognized_lines=tuple(line["recognized_text"] for line in selected_candidates),
-            selected_frames=tuple(frames_by_id[frame_id] for frame_id in evidence_ids),
+            selected_frames=(),
             line_frame_ids=tuple((line["frame_id"],) for line in selected_candidates),
             recognized_confidences=tuple(float(line["confidence"]) for line in selected_candidates),
             review_reason=review_reason,
             backup_lines=tuple(backup_lines),
+            recognized_vote_count=sum(len(votes_by_text[line["recognized_text"]]) for line in selected_candidates),
         )
 
     @staticmethod

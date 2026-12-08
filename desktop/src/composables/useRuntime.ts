@@ -1,7 +1,7 @@
-import { ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { api, errorText, requestOptions } from '../lib/api'
 import { createSseParser } from '../lib/sse'
-import type { Envelope, Snapshot } from '../lib/types'
+import type { Envelope, RescanProgress, Snapshot } from '../lib/types'
 export const runtime = shallowRef<Snapshot | null>(null)
 type SnapshotSource = 'baseline' | 'subscription' | 'sse' | 'command'
 export let snapshotSource: SnapshotSource = 'baseline'
@@ -9,9 +9,28 @@ export const connection = ref<'connecting' | 'connected' | 'reconnecting' | 'clo
 export const runtimeError = ref('')
 export const lastUpdate = ref<Date | null>(null)
 export const monitoringRequestPending = ref(false)
+export const rescanRequestPending = ref(false)
+export const rescanCommandError = ref('')
 let streamController: AbortController | null = null
 let connectionGeneration = 0
 const streamSilenceMs = 45_000
+
+export function isRescanRunning(status?: RescanProgress['status']) {
+  return status === 'starting' || status === 'running' || status === 'stopping'
+}
+
+export const rescanOccupiesDevices = computed(() => {
+  const status = runtime.value?.rescan?.status
+  return rescanRequestPending.value || isRescanRunning(status) || status === 'cleanup_failed'
+})
+
+/** 仅在记录有写回或批次结束时刷新月库数据。 */
+export function rescanRefreshNeeded(next: Snapshot, previous: Snapshot | null) {
+  return (
+    next.rescan_records_revision !== previous?.rescan_records_revision ||
+    (isRescanRunning(previous?.rescan?.status) && !isRescanRunning(next.rescan?.status))
+  )
+}
 /**
  * 更新完整运行快照和接收时间。
  * Args:
@@ -146,6 +165,7 @@ export function disconnectRuntime({ clearSnapshot = false } = {}) {
     runtime.value = null
     lastUpdate.value = null
     runtimeError.value = ''
+    rescanCommandError.value = ''
   }
 }
 /**
@@ -171,5 +191,21 @@ export async function controlMonitoring(action: 'start' | 'stop') {
   } finally {
     // 已提交的操作结束后释放操作锁。
     monitoringRequestPending.value = false
+  }
+}
+
+/** 发送手动重扫命令，并在当前后端连接上应用响应快照。 */
+export async function controlRescan(action: 'start' | 'stop') {
+  if (rescanRequestPending.value) return
+  rescanRequestPending.value = true
+  rescanCommandError.value = ''
+  const requestGeneration = connectionGeneration
+  try {
+    const snapshot = await api<Snapshot>(`/rescan/${action}`, { method: 'POST' })
+    if (requestGeneration === connectionGeneration) applySnapshot(snapshot)
+  } catch (error) {
+    if (requestGeneration === connectionGeneration) rescanCommandError.value = errorText(error)
+  } finally {
+    rescanRequestPending.value = false
   }
 }
